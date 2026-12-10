@@ -46,7 +46,9 @@ export const localVault: LocalVault = {
   async listDocs() {
     if (bridge.vaultFs) {
       const fs = bridge.vaultFs
-      const files = await fs.listFiles()
+      let files: { path: string }[] = []
+      try { files = fs.listNotes ? await fs.listNotes() : await fs.listFiles() }
+      catch { files = await fs.listFiles() }
       const out: LocalVaultFile[] = []
       for (const f of files) {
         try { out.push({ path: f.path, content: await fs.readFile(f.path) }) }

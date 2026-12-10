@@ -110,6 +110,12 @@ const makeId = () => `${Date.now().toString(36)}-${Math.random().toString(36).sl
 
 export const db = {
   listDocs: () => tx<LocalDoc[]>('docs', 'readonly', (s) => s.getAll() as IDBRequest<LocalDoc[]>),
+  /**
+   * Paths only. `listDocs()` clones every note body out of IndexedDB, which on
+   * a phone is the most expensive read in the app; callers that only need the
+   * set of known paths (mirror dedupe, tree merge) must use this instead.
+   */
+  docPaths: () => tx<IDBValidKey[]>('docs', 'readonly', (s) => s.getAllKeys()).then((k) => k.map(String)),
   getDoc: (path: string) => tx<LocalDoc | undefined>('docs', 'readonly', (s) => s.get(path) as IDBRequest<LocalDoc | undefined>),
   putDoc: (doc: LocalDoc) => tx<IDBValidKey>('docs', 'readwrite', (s) => s.put(doc)),
   deleteDoc: (path: string) => tx<undefined>('docs', 'readwrite', (s) => s.delete(path) as unknown as IDBRequest<undefined>),

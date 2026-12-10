@@ -1,8 +1,9 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { Icon } from '../components/Icons'
 import type { FileActions } from '../components/Sidebar'
-import type { TreeNode } from '../types'
+import type { Heading, TreeNode } from '../types'
+import { outlineRows } from '../lib/outline'
 import { MobileConnect } from './MobileConnect'
 import type { MobileConnectProps } from './MobileConnect'
 import { MobileEditorBar, MobileEditorSeg } from './MobileEditorBar'
@@ -76,6 +77,10 @@ export interface MobileProps {
   /** Pin focus back onto the editor when a toolbar button is tapped. */
   onPinFocus: () => void
   onOpenHistory: () => void
+  /** Outline panel: headings already parsed from the current note. */
+  headings: Heading[]
+  activeLine: number
+  onOutlineJump: (line: number) => void
   /* ---- status ---- */
   lanLabel: string
   connected: boolean
@@ -183,17 +188,30 @@ export function MobileShell(props: MobileProps) {
   // Keep the shell (and the format strip) above the soft keyboard.
   useMobileViewportHeight(true)
 
+  const [outlineOpen, setOutlineOpen] = useState(false)
+  const outline = useMemo(() => outlineRows(props.headings), [props.headings])
+  const activeId = useMemo(() => {
+    let id = ''
+    for (const h of props.headings) if (h.line <= props.activeLine) id = h.id
+    return id
+  }, [props.headings, props.activeLine])
+
+  // Leaving the editor must not leave the drawer floating over the notes tab.
+  useEffect(() => { if (!showEditor) setOutlineOpen(false) }, [showEditor])
+
   useEffect(() => {
-    if (!props.sheet) return
+    if (!props.sheet && !outlineOpen) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       // A real dialog owns Escape while it is open.
       if (document.querySelector('.modal-backdrop')) return
+      // The drawer sits above the action sheet, so close it first.
+      if (outlineOpen) { setOutlineOpen(false); return }
       props.setSheet(null)
     }
     document.addEventListener('keydown', onKey, true)
     return () => document.removeEventListener('keydown', onKey, true)
-  }, [props.sheet, props.setSheet])
+  }, [props.sheet, props.setSheet, outlineOpen])
 
   const closeSheet = () => props.setSheet(null)
 
@@ -218,6 +236,11 @@ export function MobileShell(props: MobileProps) {
             <button className={`m-ab-save ${props.dirty ? '' : 'off'}`} disabled={!props.dirty} onClick={props.onSave}>
               保存
             </button>
+            <button
+              className={`m-ab-btn compact ${outlineOpen ? 'on' : ''}`}
+              onClick={() => { props.setSheet(null); setOutlineOpen(true) }}
+              aria-label="目录" title="目录"
+            ><Icon name="outline" size={20} /></button>
             <button className="m-ab-btn compact" onClick={props.onSync} aria-label="同步当前笔记" title="同步当前笔记">
               <Icon name="sync" size={20} />
             </button>
@@ -304,6 +327,33 @@ export function MobileShell(props: MobileProps) {
           )}
         </section>
       </div>
+
+      {/* outline drawer: covers the content, keeps the app bar reachable */}
+      <div className={`m-outline-mask ${outlineOpen ? 'on' : ''}`} onClick={() => setOutlineOpen(false)} />
+      <aside className={`m-outline ${outlineOpen ? 'on' : ''}`} aria-hidden={!outlineOpen}>
+        <div className="m-outline-head">
+          <strong>目录</strong>
+          <span>{outline.length ? `${outline.length} 个标题` : '暂无标题'}</span>
+          <button className="m-outline-close" onClick={() => setOutlineOpen(false)} aria-label="关闭目录">
+            <Icon name="close" size={18} />
+          </button>
+        </div>
+        <div className="m-outline-list">
+          {outline.length ? outline.map((h) => (
+            <button
+              key={h.id}
+              className={`m-outline-row lvl-${Math.min(h.level, 6)} ${h.id === activeId ? 'active' : ''}`}
+              style={{ paddingLeft: 14 + h.depth * 14 }}
+              onClick={() => { setOutlineOpen(false); props.onOutlineJump(h.line) }}
+            >
+              <span className="m-outline-dot" />
+              <span className="m-outline-text">{h.text || '（无标题）'}</span>
+            </button>
+          )) : (
+            <div className="m-outline-empty">用 # 标题 建立目录</div>
+          )}
+        </div>
+      </aside>
 
       {!showEditor && (
         <nav className="m-tabbar">

@@ -124,9 +124,16 @@ export async function bootstrapMirror(): Promise<number> {
     // copy the desktop vault: copying notes across is 拉取 / converge's job.
     const fs = bridge.vaultFs
     if (!fs) return 0
-    const existing = new Set((await db.listDocs()).map((d) => d.path))
+    // Paths only: reading every mirrored body just to build the dedupe set is
+    // the single most expensive IndexedDB call on a phone cold start.
+    const existing = new Set(await db.docPaths())
     let n = 0
-    const files = await fs.listFiles().catch(() => [] as { path: string; mtime?: number }[])
+    // Notes only: the cached native list skips history/versions/img, so boot
+    // does not walk thousands of snapshots before showing the file tree.
+    // Old shells without listNotes fall back to the full inventory.
+    let files: { path: string; mtime?: number }[] = []
+    try { files = fs.listNotes ? await fs.listNotes() : await fs.listFiles() }
+    catch { files = await fs.listFiles().catch(() => []) }
     for (const f of files) {
       const p = f.path
       if (!/\.(md|markdown|txt)$/i.test(p) || p.startsWith('.') || p.includes('/.')) continue
@@ -139,7 +146,7 @@ export async function bootstrapMirror(): Promise<number> {
     }
     return n
   }
-  if ((await db.listDocs()).length) return 0
+  if ((await db.docPaths()).length) return 0
   if (!(await api.health())) return 0
   let files: TreeNode[] = []
   try { files = flattenTree((await api.tree('')).tree) } catch { return 0 }

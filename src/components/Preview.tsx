@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react'
 import type { RefObject, MouseEvent } from 'react'
 import { Icon } from './Icons'
 import { assetUrl, assetDiskUrl } from '../lib/sync'
+import { hasMobileAssetFs, mobileAssetUrl } from '../lib/mobileAssets'
+
+const BLANK_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
 
 interface Props {
   html: string
@@ -18,7 +21,42 @@ interface Props {
 export function Preview({ html, containerRef, onScroll, onTaskToggle, onWiki, onJump, asset, onCloseAsset }: Props) {
   const [srcIndex, setSrcIndex] = useState(0)
   const [failed, setFailed] = useState(false)
-  useEffect(() => { setSrcIndex(0); setFailed(false) }, [asset])
+  const [mobileSrc, setMobileSrc] = useState('')
+  const mobileAssets = hasMobileAssetFs()
+  useEffect(() => { setSrcIndex(0); setFailed(false); setMobileSrc('') }, [asset])
+
+  // Phone: read the attachment bytes from the user's SAF folder. There is no
+  // /raw service on Android, so every local image used to 404.
+  useEffect(() => {
+    if (!asset || !mobileAssets) return
+    let alive = true
+    void mobileAssetUrl(asset).then((url) => {
+      if (!alive) return
+      if (url) setMobileSrc(url)
+      else setFailed(true)
+    })
+    return () => { alive = false }
+  }, [asset, mobileAssets])
+
+  // Same swap for images embedded in the rendered note. The effect runs when
+  // the HTML changes; blob URLs are cached across notes by mobileAssets.
+  useEffect(() => {
+    if (!mobileAssets) return
+    const root = containerRef.current
+    if (!root) return
+    let alive = true
+    const images = Array.from(root.querySelectorAll<HTMLImageElement>('img[data-lumen-asset]'))
+    for (const img of images) {
+      const path = img.dataset.lumenAsset || ''
+      if (!path) continue
+      void mobileAssetUrl(path).then((url) => {
+        if (!alive) return
+        if (url) img.src = url
+        else img.dataset.assetMissing = '1'
+      })
+    }
+    return () => { alive = false }
+  }, [html, containerRef, mobileAssets])
 
   const handleClick = (e: MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement
@@ -47,7 +85,9 @@ export function Preview({ html, containerRef, onScroll, onTaskToggle, onWiki, on
   const urls = asset
     ? [assetDiskUrl(asset), assetUrl(asset)].filter((v, i, a) => a.indexOf(v) === i)
     : []
-  const src = urls[Math.min(srcIndex, Math.max(0, urls.length - 1))] || ''
+  const src = asset
+    ? (mobileAssets ? (mobileSrc || BLANK_IMAGE) : (urls[Math.min(srcIndex, Math.max(0, urls.length - 1))] || ''))
+    : ''
 
   return (
     <div className="preview-scroll" ref={containerRef} onScroll={onScroll}>
@@ -70,6 +110,7 @@ export function Preview({ html, containerRef, onScroll, onTaskToggle, onWiki, on
                 src={src} alt={assetName}
                 onLoad={() => setFailed(false)}
                 onError={() => {
+                  if (mobileAssets) { setFailed(true); return }
                   if (srcIndex + 1 < urls.length) setSrcIndex((v) => v + 1)
                   else setFailed(true)
                 }}

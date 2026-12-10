@@ -343,7 +343,10 @@ interface NotifyEvent { path: string; action: 'write' | 'delete'; content?: stri
 async function localInventory(): Promise<Map<string, Entry>> {
   const f = nativeFs()
   const map = new Map<string, Entry>()
-  for (const file of await f.listFiles()) {
+  let listed: { path: string; mtime?: number }[] = []
+  try { listed = f.listNotes ? await f.listNotes() : await f.listFiles() }
+  catch { listed = await f.listFiles() }
+  for (const file of listed) {
     if (!isNote(file.path)) continue
     const content = await f.readFile(file.path).catch(() => null)
     if (content === null) continue

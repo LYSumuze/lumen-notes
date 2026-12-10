@@ -289,6 +289,13 @@ export function Editor({
       },
       /** Soft keyboard can shrink the viewport without moving the caret. */
       ensureCursorVisible() {
+        // Only meaningful while the user is actually editing (IME up). Without
+        // focus the caret can sit at an old position — e.g. document start
+        // right after a pane switch — and centring it would yank the freshly
+        // positioned scroll back there. A pane switch fires the same viewport
+        // resize (the edit toolbar appears), which is exactly when this used
+        // to drag the editor back to line 1 on Android.
+        if (!view.hasFocus) return
         try {
           view.dispatch({
             effects: EditorView.scrollIntoView(view.state.selection.main.head, { y: 'center', yMargin: 24 }),

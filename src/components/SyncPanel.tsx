@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react'
 import QRCode from 'qrcode'
 import { Icon } from './Icons'
 import { formatShortcut } from '../lib/commands'
-import { api } from '../lib/sync'
 import { revealPath, chooseVault, hasSystemTray } from '../native/platform'
 import { isAndroidNative, LumenScan, readAndroidClipboard } from '../native/androidBridge'
 import type { CommandDef, Device, SyncInfo, SyncScope, ThemeName, TreeSort, VaultSort } from '../types'
@@ -60,6 +59,11 @@ interface Props {
   isDesktop: boolean
   currentPath: string
   currentContent: string
+  /** Phone: the device's own SAF folder name. `info.vault` is the computer's
+   *  path and is empty whenever the two are not paired. */
+  vaultName?: string
+  /** Builds the diagnostic report where this platform can actually store it. */
+  onExportLog: () => Promise<{ path: string; degraded?: boolean }>
   onToast: (text: string, action?: { label: string; run: () => void }) => void
   onVaultChanged: () => void
   /** Desktop: open the native folder picker. Web: disabled (explained in UI). */
@@ -97,6 +101,13 @@ export function SyncPanel(props: Props) {
   const [copied, setCopied] = useState('')
   const [linkInput, setLinkInput] = useState('')
   const mobile = isAndroidNative()
+  /**
+   * Which vault to print. `info.vault` is the *computer's* folder path and is
+   * null whenever the phone is not paired — that used to render as a bare dash
+   * on both 仓库 and 关于. On a phone the real vault is the folder the user
+   * granted through SAF, whose name the shell already tracks.
+   */
+  const vaultDisplay = mobile ? (props.vaultName || '手机仓库') : (info?.vault || '—')
   const [exporting, setExporting] = useState(false)
   const [lastReport, setLastReport] = useState('')
   // 「编辑工具栏」现在两端都有：手机底部是键盘附件栏，桌面是标题栏下的
@@ -183,12 +194,12 @@ export function SyncPanel(props: Props) {
     }).catch(() => {})
   }
 
-  /** One click: build the diagnostic report on the service and offer to reveal it. */
+  /** One click: build the diagnostic report and offer to reveal / copy it. */
   const exportReport = async () => {
     if (exporting) return
     setExporting(true)
     try {
-      const r = await api.report()
+      const r = await props.onExportLog()
       setLastReport(r.path)
       const run = () => {
         if (props.isDesktop) void revealPath(r.path).catch(() => {})
@@ -197,8 +208,10 @@ export function SyncPanel(props: Props) {
       props.onToast(
         r.degraded
           ? `安装目录不可写，报告已保存到：${r.path}`
-          : `诊断报告已生成：${r.path}`,
-        { label: props.isDesktop ? '打开所在文件夹' : '复制路径', run },
+          : mobile
+            ? `日志已保存到仓库：${r.path}`
+            : `诊断报告已生成：${r.path}`,
+        { label: props.isDesktop ? '打开所在文件夹' : mobile ? '复制文件名' : '复制路径', run },
       )
     } catch (e: any) {
       props.onToast('导出日志失败：' + (e?.message || '未知错误'))
@@ -239,10 +252,12 @@ export function SyncPanel(props: Props) {
                   <Icon name="folder" size={17} />
                   <div>
                     <strong>笔记仓库</strong>
-                    {!online && <span>离线 · 无法读取仓库路径</span>}
+                    {mobile
+                      ? <span>系统文件夹授权（SAF）· 仅本机</span>
+                      : (!online && <span>离线 · 无法读取仓库路径</span>)}
                   </div>
                 </div>
-                <div className="vault-path" title={info?.vault || ''}>{info?.vault || '—'}</div>
+                <div className="vault-path" title={vaultDisplay}>{vaultDisplay}</div>
                 <div className="local-card-actions">
                   <button
                     className="btn btn-primary"
@@ -432,7 +447,7 @@ export function SyncPanel(props: Props) {
               <div className="about-rows">
                 <div><span>版本</span><strong>v{APP_VERSION}</strong></div>
                 <div><span>平台</span><strong>{platformLabel}</strong></div>
-                <div><span>仓库</span><strong className="about-path" title={info?.vault || ''}>{info?.vault || '—'}</strong></div>
+                <div><span>仓库</span><strong className="about-path" title={vaultDisplay}>{vaultDisplay}</strong></div>
               </div>
               <div className="about-actions">
                 <button className="btn" disabled={exporting} onClick={() => void exportReport()}>

@@ -1,7 +1,12 @@
 import { Capacitor } from '@capacitor/core'
 import { createRoot } from 'react-dom/client'
 import App from './App'
+import { installLogCapture } from './lib/mlog'
 import './styles.css'
+
+// Uncaught errors must land in the exportable ring before anything else can
+// throw: on a phone there is no log file to look at afterwards.
+installLogCapture()
 
 if (Capacitor.isNativePlatform()) {
   document.documentElement.dataset.platform = Capacitor.getPlatform()

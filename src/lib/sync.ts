@@ -63,6 +63,11 @@ export const clientId = (() => {
 })()
 
 export const getBase = () => base
+/** True once the user paired / entered a real sync origin on this device.
+ *  On Android the default is the Capacitor local origin, which is not a
+ *  server: probing it only delays boot, so the shell skips health until a
+ *  target actually exists. */
+export const hasConfiguredBase = () => Boolean(storage.get(LS_BASE))
 /** Accept `192.168.1.10:2333`, `http://…`, `https://…` and return a clean origin. */
 export function normalizeBase(v: string): string {
   const raw = String(v || '').trim()

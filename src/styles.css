@@ -1677,6 +1677,12 @@ html[data-platform="android"] .m-shell {
   box-shadow: 0 1px 4px rgba(0,0,0,.12); }
 .m-panes { flex: 1 1 auto; min-height: 0; display: flex; position: relative; }
 .m-panes .pane { flex: 1 1 100%; width: 100%; }
+/* Phone: both panes stay `display:none` while switched away. A hidden box
+   silently drops `scrollTop`, so neither pane can be scrolled until it is
+   actually visible — positioning happens in the layout effect after the pane
+   switch, never on the hidden one. (The earlier `visibility:hidden` trick
+   looked right in desktop Chrome but Android WebView does not scroll a hidden
+   CodeMirror, which left the editor pinned to line 1 after reading.) */
 .m-panes .editor-host .cm-content { padding-bottom: 22vh; }
 .m-panes .preview-inner { padding: 16px 18px 22vh; }
 /* .m-toolbar is fully defined later in the v68/v69 blocks; keep only the
@@ -1705,6 +1711,16 @@ html[data-platform="android"] .m-shell {
 .m-filetree .tree-more { opacity: 1; width: 40px; height: 40px; border-radius: 8px; }
 .m-filetree .panel-head { min-height: 38px; font-size: 12.5px; }
 
+/* First paint on the notes tab, before the native SAF listing returns. Same row
+   height and rhythm as .m-filetree .tree-row so nothing jumps when it lands. */
+.m-tree-skeleton { margin-top: 12px; display: flex; flex-direction: column; }
+.m-tree-skeleton-row {
+  display: block; height: 14px; margin: 15px 0 15px 14px; border-radius: 7px;
+  background: var(--border-soft); animation: m-skeleton 1.1s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) { .m-tree-skeleton-row { animation: none } }
+@keyframes m-skeleton { 0%, 100% { opacity: .55 } 50% { opacity: 1 } }
+
 /* -------------------------------------------------------- bottom sheet */
 .m-sheet-mask {
   position: absolute; inset: 0; z-index: 80; background: rgba(0,0,0,.42);
@@ -1727,6 +1743,57 @@ html[data-platform="android"] .m-shell {
 }
 .m-sheet-btn:last-child { border-bottom: 0; }
 .m-sheet-btn.danger { color: var(--danger); }
+
+/* --------------------------------------------------------- outline drawer
+   Phone equivalent of the desktop outline sidebar. Sits under the app bar so
+   back / save stay reachable, and above the action sheet (z 80/81). */
+.m-outline-mask {
+  position: absolute; left: 0; right: 0; top: 54px; bottom: 0; z-index: 80;
+  background: rgba(0,0,0,.26); opacity: 0; pointer-events: none;
+  transition: opacity .18s ease;
+}
+.m-outline-mask.on { opacity: 1; pointer-events: auto; }
+.m-outline {
+  position: absolute; top: 54px; right: 0; bottom: 0; z-index: 81;
+  width: min(86%, 340px); display: flex; flex-direction: column;
+  background: var(--bg-float); border-left: 1px solid var(--border);
+  box-shadow: -12px 0 32px rgba(0,0,0,.18);
+  transform: translateX(100%); pointer-events: none;
+  transition: transform .2s ease;
+}
+.m-outline.on { transform: translateX(0); pointer-events: auto; }
+.m-outline-head {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  padding: 12px 10px 10px 16px; border-bottom: 1px solid var(--border);
+}
+.m-outline-head strong { font-size: 15px; color: var(--text-normal); }
+.m-outline-head span { flex: 1 1 auto; font-size: 12px; color: var(--text-faint); }
+.m-outline-close {
+  width: 40px; height: 40px; border-radius: 9px; flex: 0 0 40px;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--text-muted);
+}
+.m-outline-close:active { background: var(--bg-hover); }
+.m-outline-list {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch; padding: 8px 8px 28px;
+}
+.m-outline-row {
+  width: 100%; min-height: 44px; display: flex; align-items: center; gap: 8px;
+  padding: 0 12px; border-radius: 8px; text-align: left;
+  font-size: 14px; color: var(--text-muted);
+  -webkit-tap-highlight-color: transparent;
+}
+.m-outline-row:active { background: var(--bg-hover); }
+.m-outline-row.active { color: var(--accent); background: var(--accent-soft); }
+.m-outline-row.lvl-1 { font-weight: 600; color: var(--text-normal); }
+.m-outline-row.lvl-1.active { color: var(--accent); }
+.m-outline-dot {
+  width: 4px; height: 4px; border-radius: 50%;
+  background: currentColor; opacity: .6; flex: 0 0 auto;
+}
+.m-outline-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-outline-empty { padding: 28px 16px; text-align: center; font-size: 13px; color: var(--text-faint); }
 
 /* ===== v67 · phone theme, keyboard-safe viewport, format strip =========
    These rules are appended last so they win over the earlier phone block
@@ -1894,8 +1961,9 @@ html[data-platform="android"] .toast-close {
 /* Vertical rules plus the top border read as a floating card. Keep the DOM
    nodes (the bar component renders them) but take them out of the layout. */
 .m-toolbar-div, .m-toolbar-div.pin { display: none; }
-/* The top-bar buttons on the editor screen: save + sync + fetch + more. */
+/* The top-bar buttons on the editor screen: save + outline + sync + fetch + more. */
 .m-ab-btn.compact { flex: 0 0 40px; width: 40px; }
+.m-ab-btn.compact.on { color: var(--accent); background: var(--accent-soft); }
 html[data-platform="android"] .m-ab-save { padding: 0 12px; height: 38px; }
 
 /* --------------------------------------------------- desktop format strip

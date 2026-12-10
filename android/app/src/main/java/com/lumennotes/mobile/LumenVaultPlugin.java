@@ -7,7 +7,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.UriPermission;
+import android.database.Cursor;
 import android.net.Uri;
+import android.provider.DocumentsContract;
 import android.util.Base64;
 
 import androidx.activity.result.ActivityResult;
@@ -118,6 +120,14 @@ public class LumenVaultPlugin extends Plugin {
         DocumentFile r = root();
         if (r == null) throw new IOException("NO_VAULT: 请先在欢迎页选择仓库文件夹");
         return r;
+    }
+
+    private Uri requireTreeUri() throws IOException {
+        Uri uri = savedUri();
+        if (uri == null || !hasPersisted(uri)) {
+            throw new IOException("NO_VAULT: 请先在欢迎页选择仓库文件夹");
+        }
+        return uri;
     }
 
     private String displayName(DocumentFile root) {
@@ -268,11 +278,16 @@ public class LumenVaultPlugin extends Plugin {
 
     /* ------------------------------------------------------------- VaultFs */
 
+    /**
+     * Full inventory, including dot directories and img/. Kept for attachment
+     * sync and cloud snapshots, which genuinely need those files.
+     */
     @PluginMethod
     public void listFiles(PluginCall call) {
         try {
+            Uri tree = requireTreeUri();
             JSArray files = new JSArray();
-            walk(requireRoot(), "", files);
+            walk(tree, DocumentsContract.getTreeDocumentId(tree), "", files, false, false, 0);
             JSObject ret = new JSObject();
             ret.put("files", files);
             call.resolve(ret);
@@ -281,22 +296,68 @@ public class LumenVaultPlugin extends Plugin {
         }
     }
 
-    private void walk(DocumentFile dir, String prefix, JSArray out) {
-        DocumentFile[] children = dir.listFiles();
-        if (children == null) return;
-        for (DocumentFile f : children) {
-            String name = f.getName();
-            if (name == null) continue;
-            String rel = prefix.isEmpty() ? name : prefix + "/" + name;
-            if (f.isDirectory()) {
-                walk(f, rel, out);
-                continue;
+    /**
+     * Notes only. This is the hot path for the file tree and for the startup
+     * mirror: skip dot directories (.lumen-vcs / .lumen-history can hold
+     * thousands of snapshots) and the root img/ subtree, and read every
+     * child's metadata in ONE cursor per directory instead of three
+     * ContentResolver queries per file. The old DocumentFile walk made every
+     * cold start and every tree refresh crawl on a large vault.
+     */
+    @PluginMethod
+    public void listNotes(PluginCall call) {
+        try {
+            Uri tree = requireTreeUri();
+            JSArray files = new JSArray();
+            walk(tree, DocumentsContract.getTreeDocumentId(tree), "", files, true, true, 0);
+            JSObject ret = new JSObject();
+            ret.put("files", files);
+            call.resolve(ret);
+        } catch (Exception e) {
+            reject(call, e);
+        }
+    }
+
+    private static boolean isNoteName(String name) {
+        String n = name.toLowerCase();
+        return n.endsWith(".md") || n.endsWith(".markdown") || n.endsWith(".txt");
+    }
+
+    private void walk(
+            Uri tree, String docId, String prefix, JSArray out,
+            boolean notesOnly, boolean skipHidden, int depth) {
+        if (depth > 32) return; // pathological tree / provider cycle guard
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        String[] projection = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_SIZE,
+        };
+        try (Cursor c = getContext().getContentResolver()
+                .query(children, projection, null, null, null)) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String id = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (id == null || name == null || name.isEmpty()) continue;
+                if (skipHidden && name.startsWith(".")) continue;
+                String rel = prefix.isEmpty() ? name : prefix + "/" + name;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    // img/ at the vault root only exists for attachments.
+                    if (notesOnly && prefix.isEmpty() && name.equals("img")) continue;
+                    walk(tree, id, rel, out, notesOnly, skipHidden, depth + 1);
+                    continue;
+                }
+                if (notesOnly && !isNoteName(name)) continue;
+                JSObject o = new JSObject();
+                o.put("path", rel);
+                o.put("size", c.isNull(4) ? 0L : c.getLong(4));
+                o.put("mtime", c.isNull(3) ? 0L : c.getLong(3));
+                out.put(o);
             }
-            JSObject o = new JSObject();
-            o.put("path", rel);
-            o.put("size", f.length());
-            o.put("mtime", f.lastModified());
-            out.put(o);
         }
     }
 

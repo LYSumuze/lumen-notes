@@ -1,4 +1,4 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ChangeEvent as ReactChangeEvent } from 'react'
 import { Editor } from './components/Editor'
 import { Preview } from './components/Preview'
@@ -21,10 +21,12 @@ import { renderMarkdown } from './lib/markdown'
 import { ScrollSync } from './lib/scrollSync'
 import { db } from './lib/db'
 import type { LocalDoc } from './lib/db'
-import { api, connectSync, clientId, getBase, setBase, setSession, normalizeBase } from './lib/sync'
+import { api, connectSync, clientId, getBase, hasConfiguredBase, setBase, setSession, normalizeBase } from './lib/sync'
 import type { SyncConnection, PresenceInfo } from './lib/sync'
 import { bootstrapMirror, mergeTrees, pathsToTree, flattenTree, inScope, fetchUpdates, publishCloud } from './lib/syncEngine'
 import { drafts } from './lib/draft'
+import { readTreeCache, writeTreeCache, clearTreeCache } from './lib/treeCache'
+import { mlog, logLines } from './lib/mlog'
 import { fnv1a } from './lib/hash'
 import { fsAccess, downloadFile } from './lib/fsAccess'
 import { isDesktopApp, isNativeApp, chooseVault, acceptVault, bridge, isWebBrowser, deviceLabel, isFirstRun, showWelcomeOnLaunch, listVaults, selectVault, createVault, onAskClose, resolveClose, osPlatform, hasSystemTray } from './native/platform'
@@ -85,8 +87,20 @@ const DESKTOP = isDesktopApp()
 /** Only the Android Capacitor shell uses the phone UI. Desktop / browser keep
  *  their original render tree, so nothing here can regress the Windows build. */
 const MOBILE = isAndroidNative()
+/** Stand-in for "nothing is being previewed": keeps the phone list page from
+ *  paying for a Markdown/KaTeX render of a document that is not on screen. */
+const EMPTY_RENDER: ReturnType<typeof renderMarkdown> = { html: '', headings: [] }
+/**
+ * The phone's last known note list, read once at module load so the very first
+ * frame can paint real rows instead of placeholder bars. The fresh SAF listing
+ * replaces it a moment later; nothing downstream treats it as authoritative.
+ */
+const BOOT_TREE_PATHS = MOBILE ? readTreeCache() : null
 /** 每台设备一个稳定且唯一的 id；旧的 'desktop' / 'mobile' 会让两台手机撞车。 */
 const DEVICE_ID = clientId
+/** Injected by vite.config.ts from package.json (single source of truth). */
+declare const __APP_VERSION__: string
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.0'
 
 function scopeValue(path: string, scope: SettingsValues['scope']) {
   if (scope === 'file') return path
@@ -256,7 +270,11 @@ export default function App() {
   const [mPane, setMPane] = useState<'edit' | 'read'>('edit')
   const [mSheet, setMSheet] = useState<MobileSheet>(null)
 
-  const [tree, setTree] = useState<TreeNode[]>([])
+  const [tree, setTree] = useState<TreeNode[]>(() => (BOOT_TREE_PATHS ? pathsToTree(BOOT_TREE_PATHS) : []))
+  // Phone only: a cold start paints the shell before the native SAF listing
+  // returns, so the notes tab shows placeholder rows instead of a blank area.
+  // A cached snapshot counts as ready — it is a real list, just a stale one.
+  const [treeReady, setTreeReady] = useState(() => Boolean(BOOT_TREE_PATHS))
   const [currentPath, setCurrentPath] = useState('')
   const [content, setContent] = useState('')
   /** Image shown in the preview pane instead of the note (double-click in tree). */
@@ -376,6 +394,34 @@ export default function App() {
   const workspaceRef = useRef<HTMLDivElement>(null)
   const connRef = useRef<SyncConnection | null>(null)
   const syncRef = useRef<ScrollSync | null>(null)
+  /**
+   * Phone only, one-shot alignment for whichever pane is about to become
+   * visible. Both phone panes are `display:none` while switched away, and a
+   * hidden box silently drops every `scrollTop` write — so the line is measured
+   * from the pane that is still on screen and applied in a layout effect once
+   * the target pane is laid out (before paint, so it never flashes at line 1).
+   * A user scroll on the target pane drops the pending value immediately.
+   *
+   * Two directions, two slots:
+   *  - `pendingReadLine`: editor -> reading (set when switching to reading)
+   *  - `pendingEditLine`: reading -> editor (set when switching to editing)
+   */
+  const pendingReadLine = useRef<number | null>(null)
+  const pendingEditLine = useRef<number | null>(null)
+  /**
+   * True from the moment a pane switch starts until the incoming pane has
+   * settled. Making a pane visible fires a synthetic `scroll` on WebView; that
+   * echo must not be mistaken for the user taking over and cancelling the
+   * one-shot alignment.
+   */
+  const switchingRef = useRef(false)
+  /**
+   * Phone file list: a row is only marked as "current" once a note has really
+   * been opened in this session. `restoreLastDoc()` preloads the last note on a
+   * cold start (the draft guard and the reading pane depend on it), and
+   * highlighting that row made the list look as if it had been tapped.
+   */
+  const [listActive, setListActive] = useState('')
   const dirtyRef = useRef(false)
   const onlineRef = useRef(false)
   const treeRef = useRef<TreeNode[]>([])
@@ -427,6 +473,9 @@ export default function App() {
   }
 
   const showToast = useCallback((text: string, action?: ToastState['action'], sticky = false) => {
+    // Everything the user can see also goes into the exportable ring; that is
+    // how a phone report gets its content without a desktop service.
+    mlog('toast', action ? `${text} / ${action.label}` : text)
     setToast({ id: Date.now() + Math.random(), text, action, sticky })
   }, [])
   const dismissToast = useCallback(() => setToast(null), [])
@@ -540,6 +589,7 @@ export default function App() {
   const applyTree = useCallback((t: TreeNode[]) => {
     treeRef.current = t
     setTree(t)
+    setTreeReady(true)
   }, [])
 
   const applyDoc = useCallback((doc: DocMeta | LocalDoc) => {
@@ -554,6 +604,8 @@ export default function App() {
     setVersion(doc.version || 1)
     setCurrentPath(doc.path)
     setActiveLine(0)
+    pendingReadLine.current = null
+    pendingEditLine.current = null
     // 打开的是已保存副本（在线时先读磁盘），所以用它重建「已保存」的图片引用集。
     setPreviewAsset(null)
     setSavedAssetRefs(noteImageRefs(doc.content, noteAssetDir(doc.path)))
@@ -565,6 +617,11 @@ export default function App() {
   // 声明必须早于 saveNow()：保存成功后要立刻刷新它。
   const [assets, setAssets] = useState<AssetInfo[]>([])
   const refreshAssets = useCallback(async () => {
+    // The phone's attachments live in its OWN SAF folder. Asking the desktop
+    // service here read the wrong vault and (offline) wasted a 30s timeout on
+    // every boot/save. The tree already derives img/ nodes from the saved
+    // Markdown references, so an empty inventory is correct on Android.
+    if (hasMobileVault()) { setAssets([]); return }
     try {
       const r = await api.assets()
       setAssets(r.assets || [])
@@ -916,13 +973,27 @@ export default function App() {
       // The phone's file tree comes from its own SAF folder, never from the
       // desktop REST tree (that would show the other device's notes).
       const fs = bridge.vaultFs
-      const files = fs ? await fs.listFiles().catch(() => []) : []
+      // listNotes() is the native cursor walk that skips .lumen-vcs /
+      // .lumen-history / img and is cached across boot's mirror + tree pass.
+      // Fall back to the full walk on shells that predate listNotes.
+      let files: { path: string }[] = []
+      // The display name is another bridge round trip; it must not sit between
+      // the listing and the first painted row.
+      const vaultNameTask = bridge.getVault().catch(() => '')
+      if (fs) {
+        try { files = fs.listNotes ? await fs.listNotes() : await fs.listFiles() }
+        catch { files = await fs.listFiles().catch(() => []) }
+      }
       const paths = files
         .map((f) => f.path)
         .filter((p) => /\.(md|markdown|txt)$/i.test(p) && !p.startsWith('.') && !p.includes('/.'))
         .filter((p) => inScope(p, scope))
-      setVaultName((await bridge.getVault().catch(() => '')) || '手机仓库')
+      // Rows first. The display name is cosmetic and used to sit between the
+      // listing and the first painted row, delaying the notes tab by a whole
+      // native round trip.
       applyTree(pathsToTree(paths))
+      writeTreeCache(paths)
+      void vaultNameTask.then((n) => setVaultName(n || '手机仓库'))
       return
     }
     let remoteTree: TreeNode[] = []
@@ -969,6 +1040,8 @@ export default function App() {
     setVersion(0)
     setCurrentPath('')
     setActiveLine(0)
+    pendingReadLine.current = null
+    pendingEditLine.current = null
     // An empty vault has no notes and no attachments: drop the previous
     // vault's image preview and asset list too, or it keeps pointing at a
     // /raw path that no longer exists in the newly selected folder.
@@ -1235,6 +1308,7 @@ export default function App() {
   }, [showToast, refreshLocalStats])
 
   const boot = useCallback(async () => {
+    mlog('boot', `start platform=${MOBILE ? 'android' : DESKTOP ? 'desktop' : 'web'} paired=${hasConfiguredBase()}`)
     // A phone with no granted SAF tree cannot read a single .md. Keep the
     // welcome picker in front until the user chooses a folder; onSelectVault
     // then re-runs boot() to establish the WS link and load the notes.
@@ -1243,7 +1317,11 @@ export default function App() {
       setShowWelcome(true)
       return
     }
-    const ok = await api.health()
+    // Android without a paired target has no server to probe: the default
+    // origin is the Capacitor local shell, and waiting on it only delays the
+    // first paint. Pairing writes lumen.base, so later boots probe normally.
+    const canProbe = !isAndroidNative() || hasConfiguredBase()
+    const ok = canProbe ? await api.health() : false
     onlineRef.current = ok
     setOnline(ok)
     // Fresh install: the vault has not been chosen yet. Do not read or write
@@ -1253,25 +1331,35 @@ export default function App() {
       else setInfo(null)
       return
     }
+    // Phone: the listing comes straight from the SAF tree, so it is booted
+    // first. The mirror only backfills IndexedDB for offline opening and the
+    // local stats only feed one settings row; neither may delay first paint.
+    const phoneVault = hasMobileVault()
     if (ok) {
       const flushed = await flushPending().catch(() => 0)
       if (flushed) showToast(`已把 ${flushed} 条离线版本写入本地仓库`)
-      // 启动只做一次只读镜像，绝不自动推拉或合并。任何差异都留给用户点
-      // 「拉取」后在分屏里选版本。
-      const n = await bootstrapMirror()
-      if (n) showToast(`已把电脑仓库的 ${n} 篇笔记复制到本设备（不会回推）`)
+      if (!phoneVault) {
+        // 启动只做一次只读镜像，绝不自动推拉或合并。任何差异都留给用户点
+        // 「拉取」后在分屏里选版本。
+        const n = await bootstrapMirror()
+        if (n) showToast(`已把电脑仓库的 ${n} 篇笔记复制到本设备（不会回推）`)
+      }
       await latest.current.refreshInfo()
       latest.current.connect()
-    } else {
-      setInfo(null)
-      // Offline phone: mirror the SAF notes into IndexedDB anyway, otherwise
-      // the editor would have nothing to open without the desktop service.
-      if (hasMobileVault()) await bootstrapMirror().catch(() => 0)
-    }
+    } else setInfo(null)
     await latest.current.refreshTree()
+    mlog('boot', `tree ready notes=${flattenTree(latest.current.tree).length} cached=${BOOT_TREE_PATHS ? BOOT_TREE_PATHS.length : 0}`)
     void refreshAssets()
+    if (phoneVault) {
+      // Offline phone still mirrors its SAF notes into IndexedDB — otherwise the
+      // editor would have nothing to open — but only after the notes tab is up.
+      void bootstrapMirror().catch(() => 0)
+    }
     await latest.current.restoreLastDoc()
-    await refreshLocalStats()
+    // Storage counters are computed on demand (settings panel) and after every
+    // save. Reading every note body here made a cold start pay for a number
+    // nobody was looking at yet.
+    if (!phoneVault) await refreshLocalStats()
     // Crash / refresh parachute: ONE dialog for the unsaved text parked before
     // unload. It used to be a "restore / discard" confirm, and then the very
     // same buffer triggered the leave-guard as soon as a note was opened.
@@ -1471,14 +1559,24 @@ export default function App() {
     const noteBase = noteAssetDir(latest.current?.currentPath || '')
     const rel = `img/${noteBase}/${base}-${stamp}-${Math.random().toString(36).slice(2, 6)}${ext}`
     try {
-      const info = await api.assetUpload(rel, file)
+      // The phone's attachment belongs in its own SAF folder. The desktop
+      // upload endpoint does not exist there and must never receive a path
+      // from the phone's vault.
+      const fs = bridge.vaultFs
+      let savedPath = rel
+      if (hasMobileVault() && fs?.writeBinary) {
+        await fs.writeBinary(rel, await file.arrayBuffer())
+      } else {
+        const info = await api.assetUpload(rel, file)
+        savedPath = info.path
+      }
       // A leading slash means "vault root" in this renderer, so the link works
       // no matter which folder the current note lives in. Newlines keep the
       // image its own block instead of gluing it to surrounding text.
-      editorRef.current?.insertText(`\n![${base}](/${info.path})\n`)
+      editorRef.current?.insertText(`\n![${base}](/${savedPath})\n`)
       await refreshTree()
       void refreshAssets()
-      showToast(`已插入图片：${info.path}`)
+      showToast(`已插入图片：${savedPath}`)
     } catch (e: any) {
       showToast('插入图片失败：' + (e?.message || '未知错误'))
     }
@@ -1520,8 +1618,72 @@ export default function App() {
   }, [applyDoc, refreshLocalStats, refreshSyncStatus, showToast])
 
   /* -------------------------------------------------------- navigation */
+  /**
+   * Edit / read switch on the phone. Both panes are `display:none` while
+   * switched away, so the outgoing pane is the only place the current line can
+   * be measured — this runs before React commits the switch, while it is still
+   * on screen and laid out. The incoming pane is then positioned in the layout
+   * effect below, once it is visible and a `scrollTop` write actually sticks.
+   *
+   * Do not measure from the pane being *hidden* (its rects are all zero), and
+   * do not scroll the pane being *shown* yet (a hidden box drops scrollTop).
+   */
+  const switchPane = useCallback((next: 'edit' | 'read') => {
+    switchingRef.current = true
+    if (next === 'read') {
+      pendingReadLine.current = editorRef.current?.getTopLine() ?? null
+      pendingEditLine.current = null
+      // Keep the soft keyboard from sitting over the reading pane.
+      try { editorRef.current?.view?.contentDOM.blur() } catch { /* not mounted */ }
+    } else {
+      // The reading pane is still visible and laid out at this instant: this
+      // is the only reliable reading of where the user actually was.
+      const line = syncRef.current?.previewTopLine()
+      pendingEditLine.current = line ?? null
+      pendingReadLine.current = null
+    }
+    setMPane(next)
+  }, [])
+  /**
+   * Put the editor on a 0-based source line by writing `scrollTop` directly.
+   * `EditorView.scrollIntoView` (used by `EditorHandle.scrollToLine`) is a state
+   * effect whose target is computed during CodeMirror's measure phase — when
+   * the pane has just come back from `display:none` that measurement is stale
+   * (zero-sized), so on WebView it resolves to the top of the document.
+   * `lineBlockAt` comes from the document's cached line heights and stays valid
+   * across visibility changes, and the DOM scroll write sticks immediately.
+   */
+  const placeEditorAtLine = useCallback((line0: number) => {
+    const handle = editorRef.current
+    const view = handle?.view
+    const scroller = handle?.scroller
+    if (!view || !scroller) return
+    const doc = view.state.doc
+    const n = Math.min(Math.max(1, Math.round(line0) + 1), doc.lines)
+    let top = 0
+    try { top = view.lineBlockAt(doc.line(n).from).top } catch { return }
+    const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+    scroller.scrollTop = Math.min(max, Math.max(0, top - 4))
+  }, [])
+  /**
+   * Outline tap. On the phone both panes take the line at the same moment: the
+   * source pane keeps its layout box even while the reading pane is on screen,
+   * so scrolling it here sticks, and the reading pane is scrolled directly when
+   * it is the visible one. No line is cached for a later switch — each pane
+   * reads the other's real position when the switch happens.
+   */
   const jumpToLine = useCallback((line: number) => {
     setActiveLine(line)
+    if (MOBILE) {
+      editorRef.current?.scrollToLine(line + 1, true)
+      if (latest.current.mEditorOpen && latest.current.mPane === 'read') {
+        // Defer one frame so the drawer's close commit and the pane's layout
+        // both land before blocks are measured. Instant, not animated: both
+        // panes must carry the new line at the same moment.
+        window.requestAnimationFrame(() => syncRef.current?.jumpFromEditor(line, false))
+      }
+      return
+    }
     editorRef.current?.scrollToLine(line + 1, true)
     if (latest.current.mode !== 'source') {
       window.requestAnimationFrame(() => syncRef.current?.jumpFromEditor(line))
@@ -1620,16 +1782,55 @@ export default function App() {
     return () => { off?.() }
   }, [confirm])
 
-  // CodeMirror is mounted inside a display:none pane while the notes tab is
-  // visible. Re-measure once it becomes visible, otherwise the first tap can
-  // land on a zero-height editor on some WebViews.
-  useEffect(() => {
+  // Position the incoming phone pane while it is visible, before paint. A
+  // `display:none` box silently drops every scrollTop write, so this cannot be
+  // done on the outgoing pane or in a deferred frame — the latter would show
+  // one frame at the pane's old position and then jump. Layout effects run
+  // after the DOM commit but before paint, which is exactly this moment.
+  useLayoutEffect(() => {
     if (!MOBILE || !mEditorOpen) return
-    const t = window.setTimeout(() => {
-      try { editorRef.current?.view?.requestMeasure?.() } catch { /* view not ready */ }
-    }, 80)
-    return () => clearTimeout(t)
-  }, [mEditorOpen, mPane])
+    let raf2 = 0
+    if (mPane === 'edit') {
+      const line = pendingEditLine.current
+      pendingEditLine.current = null
+      if (line == null) { switchingRef.current = false; return }
+      // Immediate, synchronous write against cached line heights — this is the
+      // frame the user sees, so it must not depend on CodeMirror's async
+      // measure (which is stale right after display:none -> visible).
+      placeEditorAtLine(line)
+      try { editorRef.current?.view?.requestMeasure?.() } catch { /* not ready */ }
+      const raf1 = window.requestAnimationFrame(() => {
+        // Once CodeMirror has re-measured the now-visible editor, correct the
+        // offset from the fresh geometry. Drop the guard only after this lands.
+        placeEditorAtLine(line)
+        raf2 = window.requestAnimationFrame(() => {
+          placeEditorAtLine(line)
+          switchingRef.current = false
+        })
+      })
+      return () => {
+        cancelAnimationFrame(raf1)
+        if (raf2) cancelAnimationFrame(raf2)
+        switchingRef.current = false
+      }
+    }
+    const line = pendingReadLine.current
+    pendingReadLine.current = null
+    if (line != null) {
+      syncRef.current?.refresh()
+      syncRef.current?.jumpFromEditor(line, false)
+    }
+    switchingRef.current = false
+  }, [mEditorOpen, mPane, placeEditorAtLine])
+
+  // The phone list marks a row only after a note was really opened. A cold
+  // start preloads the last note for the draft guard and the reading pane, and
+  // that must not look like the user had selected it in the list.
+  useEffect(() => {
+    if (!MOBILE) return
+    if (!currentPath) { setListActive(''); return }
+    if (mEditorOpen) setListActive(currentPath)
+  }, [mEditorOpen, currentPath])
 
   // Edits stay in memory until an explicit save. When the soft keyboard
   // changes the visual viewport, keep the caret above the toolbar.
@@ -1696,12 +1897,24 @@ export default function App() {
   }, [settings.scope, currentPath, online])
 
   const deferred = useDeferredValue(content)
-  const rendered = useMemo(() => renderMarkdown(deferred, currentPath), [deferred, currentPath])
+  /**
+   * Phone: the notes tab is a list, yet this memo used to run regardless —
+   * KaTeX / highlight.js parsing a document that is not even mounted, on the
+   * very frame that should show the file list. Rendering resumes the moment the
+   * editor opens, so the preview never paints an empty document.
+   */
+  const rendered = useMemo(
+    () => (MOBILE && !mEditorOpen ? EMPTY_RENDER : renderMarkdown(deferred, currentPath)),
+    [deferred, currentPath, mEditorOpen],
+  )
 
   useEffect(() => {
+    // Re-measure whenever the reading pane can change size: opening the editor,
+    // switching edit/read, or a resize all invalidate block offsets. Without
+    // the pane keys the anchors stayed pinned to the hidden pane's zero rects.
     const id = window.requestAnimationFrame(() => syncRef.current?.refresh())
     return () => cancelAnimationFrame(id)
-  }, [rendered.html, mode, settings.fontSize])
+  }, [rendered.html, mode, settings.fontSize, mEditorOpen, mPane])
 
   useEffect(() => {
     // An image preview has no [data-line] anchors; scrolling it must never
@@ -1740,7 +1953,13 @@ export default function App() {
   /* ---------------------------------------------------------- commands */
   const setSidebar = useCallback((tab: SidebarTab) => { setSidebarTab(tab); setSidebarOpen(true) }, [])
   const openSync = useCallback(() => { setSettingsTab('sync'); setSettingsOpen(true); latest.current.refreshInfo() }, [])
-  const openSettings = useCallback(() => { setSettingsTab('storage'); setSettingsOpen(true); void latest.current.refreshInfo() }, [])
+  const openSettings = useCallback(() => {
+    setSettingsTab('storage'); setSettingsOpen(true)
+    void latest.current.refreshInfo()
+    // Storage counters are no longer computed during boot; recompute when the
+    // panel that shows them opens.
+    void refreshLocalStats()
+  }, [refreshLocalStats])
   const openToolbarSettings = useCallback(() => { setSettingsTab('toolbar'); setSettingsOpen(true) }, [])
   /**
    * 切仓后 IDB 只是上一仓库的工作副本：全部清掉（含离线队列、版本缓存、
@@ -1753,6 +1972,7 @@ export default function App() {
     setSavedAssetRefs([])
     await db.clearVaultCache().catch(() => {})
     drafts.clearAll()
+    clearTreeCache()
     try { localStorage.removeItem(LS_RECENTS); localStorage.removeItem(LS_PATH) } catch { /* ignore */ }
     setRecents([])
     await bootstrapMirror().catch(() => 0)
@@ -1825,12 +2045,63 @@ export default function App() {
     } catch (e: any) { showToast('选择文件夹失败：' + (e?.message || '未知错误')) }
   }, [resyncVault, showToast])
 
+  /**
+   * Diagnostic export. Desktop asks its own service to write a report next to
+   * the log files. A phone has no such service — POSTing /api/report to the
+   * computer used to hang for the full 20s timeout whenever the two were not on
+   * the same LAN, and even a success left the report on the PC. So the phone
+   * builds the report itself and writes it into its own vault.
+   *
+   * `.log` is deliberately outside the .md / .markdown / .txt note filter, so
+   * the file never shows up in the notes list or in a sync round.
+   */
+  const exportLog = useCallback(async (): Promise<{ path: string; degraded?: boolean }> => {
+    const fs = bridge.vaultFs
+    if (!MOBILE || !fs?.writeFile) {
+      const r = await api.report()
+      return { path: r.path, degraded: r.degraded }
+    }
+    const d = new Date()
+    const p = (n: number, w = 2) => String(n).padStart(w, '0')
+    const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`
+    const name = `lumen-log-${stamp}.log`
+    const notes = flattenTree(treeRef.current).filter((n) => n.type === 'file')
+    const lines = [
+      'Lumen Notes 诊断日志',
+      `生成时间：${d.toLocaleString()}`,
+      `版本：v${APP_VERSION}`,
+      `平台：Android · ${navigator.userAgent}`,
+      `仓库：${latest.current.vaultName || '手机仓库'}（系统文件夹 / SAF）`,
+      `笔记数量：${notes.length}`,
+      `当前笔记：${latest.current.currentPath || '（无）'}`,
+      `同步地址：${getBase() || '（未配置）'}`,
+      `电脑端：${latest.current.online ? '已连接' : '未连接'}`
+        + ` · 同步范围 ${latest.current.settings.scope}`
+        + ` · 字号 ${latest.current.settings.fontSize}px`,
+      `SAF 能力：listNotes=${fs.listNotes ? 'yes' : 'no'} readBinary=${fs.readBinary ? 'yes' : 'no'}`,
+      '',
+      '— 最近事件 —',
+      ...logLines(),
+    ]
+    try {
+      await fs.writeFile(name, lines.join('\n'))
+    } catch (e: any) {
+      mlog('export', `write failed: ${e?.message || e}`)
+      throw e
+    }
+    mlog('export', `saved ${name} (${lines.length} lines)`)
+    return { path: name }
+  }, [])
+
   const mobileExportLog = useCallback(async () => {
     try {
-      const r = await api.report()
-      showToast('诊断报告已在电脑端生成：' + r.path)
+      const r = await exportLog()
+      showToast('日志已保存到仓库：' + r.path, {
+        label: '复制文件名',
+        run: () => { void navigator.clipboard?.writeText(r.path) },
+      })
     } catch (e: any) { showToast('导出日志失败：' + (e?.message || '未知错误')) }
-  }, [showToast])
+  }, [exportLog, showToast])
 
   const mobileUndo = useCallback(() => {
     const view = editorRef.current?.view
@@ -2076,7 +2347,7 @@ export default function App() {
     newFile, newFolder, renameNode, deleteNode, openWiki, jumpToLine,
     editorRef, setSidebar, openSync, openSettings, openHistory,
     syncCurrent, syncVaultNow, fetchNow,
-    mTab, mEditorOpen, mPane, mSheet,
+    mTab, mEditorOpen, mPane, mSheet, vaultName,
   }
 
   /* ------------------------------------------------ shared render slots
@@ -2090,7 +2361,16 @@ export default function App() {
       onChange={onContentChange}
       onHistoryChange={onHistoryChange}
       onCursor={(line, col) => { setCursor({ line, col }); setActiveLine(line - 1) }}
-      onScroll={() => { if (mode === 'split' && settings.syncScroll && !previewAsset) syncRef.current?.onEditorScroll() }}
+      onScroll={() => {
+        if (MOBILE) {
+          // Making the pane visible fires a synthetic scroll on WebView; that
+          // is not the user, so it must not cancel the one-shot alignment.
+          if (switchingRef.current) return
+          pendingEditLine.current = null
+          return
+        }
+        if (mode === 'split' && settings.syncScroll && !previewAsset) syncRef.current?.onEditorScroll()
+      }}
       onClickJump={onEditorClick}
       onHandle={(h) => { editorRef.current = h }}
       fontSize={settings.fontSize}
@@ -2102,19 +2382,35 @@ export default function App() {
     <Preview
       html={rendered.html} containerRef={previewRef}
       asset={previewAsset} onCloseAsset={() => setPreviewAsset(null)}
-      onScroll={() => { if (mode === 'split' && settings.syncScroll && !previewAsset) syncRef.current?.onPreviewScroll() }}
+      onScroll={() => {
+        if (MOBILE) {
+          // Ignore the visibility-change echo (see switchingRef).
+          if (switchingRef.current) return
+          pendingReadLine.current = null
+          return
+        }
+        if (mode === 'split' && settings.syncScroll && !previewAsset) syncRef.current?.onPreviewScroll()
+      }}
       onTaskToggle={onTaskToggle} onWiki={openWiki} onJump={onPreviewJump}
     />
   )
-  const mobileFileTree = (
+  const mobileFileTree = treeReady ? (
     <FileTree
-      tree={tree} currentPath={currentPath} vault={vaultName}
+      tree={tree} currentPath={listActive} vault={vaultName}
       showImgFolder={showImgFolder}
       imgDir={imgDir} imgAssets={imgAssets} activeAsset={previewAsset}
       scopeLabel={settings.scope !== 'vault' ? scopeLabel : undefined}
       sort={settings.treeSort} onSort={(v) => updateSettings({ treeSort: v })}
       actions={mobileFileActions}
     />
+  ) : (
+    /* Cold start: the SAF listing is a native round trip. Placeholder rows keep
+       the notes tab from looking empty (or broken) while it lands. */
+    <div className="m-tree-skeleton" aria-hidden="true">
+      {[62, 44, 70, 38, 56].map((w, i) => (
+        <span key={i} className="m-tree-skeleton-row" style={{ width: `${w}%` }} />
+      ))}
+    </div>
   )
   const mobileSearch = (
     <SearchPanel
@@ -2147,6 +2443,7 @@ export default function App() {
         onFetch={() => { setSettingsOpen(false); void fetchNow() }}
         isDesktop={DESKTOP}
         currentPath={currentPath} currentContent={content} onToast={showToast}
+        vaultName={vaultName} onExportLog={exportLog}
         onVaultChanged={() => { void refreshInfo(); void refreshTree(); void refreshLocalStats() }}
         onChangeVault={openStorage}
       />
@@ -2287,7 +2584,7 @@ export default function App() {
       <div className="app mobile-app" data-theme={effectiveTheme}>
         <MobileShell
           tab={mTab} editorOpen={mEditorOpen} pane={mPane} sheet={mSheet}
-          setTab={setMTab} setPane={setMPane} setSheet={setMSheet}
+          setTab={setMTab} setPane={switchPane} setSheet={setMSheet}
           title={currentPath ? (currentPath.split('/').pop() || '').replace(/\.(md|markdown|txt)$/i, '') : ''}
           dirty={dirty} currentPath={currentPath}
           onSave={() => void saveNow(true)}
@@ -2309,6 +2606,7 @@ export default function App() {
           onOpenSettings={openSettings} onOpenHistory={openHistory}
           onOpenToolbarSettings={openToolbarSettings}
           onPinFocus={pinEditorFocus}
+          headings={rendered.headings} activeLine={activeLine} onOutlineJump={jumpToLine}
           lanLabel={lanState.label} connected={connected}
           updates={syncStatus.updates} queued={syncStatus.queued}
           connect={{

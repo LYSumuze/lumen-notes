@@ -12,10 +12,13 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import type { NativeFileBridge, VaultFs } from './platform'
 
+type VaultEntry = { path: string; size: number; mtime: number }
+
 interface LumenVaultPlugin {
   getVault(): Promise<{ vault: string; configured: boolean }>
   chooseVault(): Promise<{ vault: string; configured: boolean } | void>
-  listFiles(): Promise<{ files: { path: string; size: number; mtime: number }[] }>
+  listFiles(): Promise<{ files: VaultEntry[] }>
+  listNotes(): Promise<{ files: VaultEntry[] }>
   readFile(o: { path: string }): Promise<{ content: string }>
   writeFile(o: { path: string; content: string }): Promise<void>
   removeFile(o: { path: string }): Promise<void>
@@ -69,6 +72,39 @@ function fromBase64(b64: string): ArrayBuffer {
   return out.buffer
 }
 
+/**
+ * SAF walks are the expensive part of a phone cold start. bootstrapMirror()
+ * and refreshTree() both ask for the same note list within a few hundred ms,
+ * so keep the result briefly and dedupe concurrent calls. Every local write
+ * invalidates it, which keeps the tree fresh after create/rename/delete.
+ */
+let notesCache: { at: number; data: VaultEntry[] } | null = null
+let notesPending: Promise<VaultEntry[]> | null = null
+let notesGen = 0
+const NOTES_TTL = 8000
+
+function invalidateNotes() {
+  notesGen++
+  notesCache = null
+}
+
+async function listNotesCached(): Promise<VaultEntry[]> {
+  const now = Date.now()
+  if (notesCache && now - notesCache.at < NOTES_TTL) return notesCache.data
+  if (notesPending) return notesPending
+  const gen = notesGen
+  notesPending = LumenVault.listNotes()
+    .then((r) => {
+      const data = (r.files || []).map((f) => ({
+        path: f.path, size: Number(f.size || 0), mtime: Number(f.mtime || 0),
+      }))
+      if (gen === notesGen) notesCache = { at: Date.now(), data }
+      return data
+    })
+    .finally(() => { notesPending = null })
+  return notesPending
+}
+
 const androidVaultFs: VaultFs = {
   listFiles: async () => {
     const { files } = await LumenVault.listFiles()
@@ -76,12 +112,25 @@ const androidVaultFs: VaultFs = {
       path: f.path, size: Number(f.size || 0), mtime: Number(f.mtime || 0),
     }))
   },
+  listNotes: listNotesCached,
   readFile: async (path) => (await LumenVault.readFile({ path })).content,
-  writeFile: async (path, content) => { await LumenVault.writeFile({ path, content }) },
-  removeFile: async (path) => { await LumenVault.removeFile({ path }) },
+  writeFile: async (path, content) => {
+    await LumenVault.writeFile({ path, content })
+    invalidateNotes()
+  },
+  removeFile: async (path) => {
+    await LumenVault.removeFile({ path })
+    invalidateNotes()
+  },
   readBinary: async (path) => fromBase64((await LumenVault.readBinary({ path })).base64),
-  writeBinary: async (path, data) => { await LumenVault.writeBinary({ path, base64: toBase64(data) }) },
-  removeBinary: async (path) => { await LumenVault.removeBinary({ path }) },
+  writeBinary: async (path, data) => {
+    await LumenVault.writeBinary({ path, base64: toBase64(data) })
+    invalidateNotes()
+  },
+  removeBinary: async (path) => {
+    await LumenVault.removeBinary({ path })
+    invalidateNotes()
+  },
 }
 
 const vaultListeners = new Set<(vault: string) => void>()
@@ -95,7 +144,9 @@ export function androidBridge(): NativeFileBridge {
     chooseVault: async () => {
       const r = await LumenVault.chooseVault()
       const vault = r && r.vault ? r.vault : null
-      if (vault) for (const cb of [...vaultListeners]) cb(vault)
+      // A different tree invalidates the cached note list even when both
+      // folders happen to contain files with the same names.
+      if (vault) { invalidateNotes(); for (const cb of [...vaultListeners]) cb(vault) }
       return vault
     },
     onVaultChanged: (cb) => {

@@ -4,6 +4,7 @@ import hljs from 'highlight.js/lib/common'
 import 'katex/dist/katex.min.css'
 import { assignIds, slugify } from './outline'
 import { assetUrl } from './sync'
+import { bridge } from '../native/platform'
 import type { Heading } from '../types'
 
 const escapeHtml = (s: string) =>
@@ -269,6 +270,11 @@ md.renderer.rules.fence = (tokens, idx, options, env, self) => {
   return line == null ? html : html.replace(/^<pre/, `<pre data-line="${line}"`)
 }
 
+/** 1x1 transparent GIF: the phone swaps it for a real blob once SAF bytes
+ *  arrive, instead of firing a doomed `/raw` request at the local shell. */
+const BLANK_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+const phoneAssets = () => bridge.kind === 'android' && Boolean(bridge.vaultFs?.readBinary)
+
 const defaultImage = md.renderer.rules.image
 md.renderer.rules.image = (tokens, idx, options, env, self) => {
   const t = tokens[idx]
@@ -283,7 +289,11 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
     const clean = src.replace(/^\/+/, '')
     const dir = String(env.filePath || '').split('/').slice(0, -1).join('/')
     const target = rootRelative || !dir ? clean : `${dir}/${clean}`
-    t.attrSet('src', assetUrl(target))
+    // The desktop renderer keeps /raw. On a phone Preview resolves this
+    // attribute from the SAF folder and replaces the placeholder with a
+    // blob URL; see src/lib/mobileAssets.ts.
+    t.attrSet('data-lumen-asset', target)
+    t.attrSet('src', phoneAssets() ? BLANK_IMAGE : assetUrl(target))
   }
   t.attrSet('loading', 'lazy')
   return defaultImage ? defaultImage(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options)

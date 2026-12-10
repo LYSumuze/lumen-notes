@@ -22,7 +22,12 @@ export type PlatformKind = 'web' | 'desktop' | 'android' | 'ios'
 
 /** Optional native filesystem operations for a device-local vault folder. */
 export interface VaultFs {
+  /** Full tree, including .lumen-vcs / .lumen-history and img/. */
   listFiles: () => Promise<{ path: string; size?: number; mtime?: number }[]>
+  /** Notes only, dot directories and the root img/ subtree skipped.
+   *  Android implements this with one cursor per directory; the JS layer
+   *  caches it briefly so boot does not walk the SAF tree twice. */
+  listNotes?: () => Promise<{ path: string; size?: number; mtime?: number }[]>
   readFile: (path: string) => Promise<string>
   writeFile: (path: string, content: string) => Promise<void>
   removeFile: (path: string) => Promise<void>
