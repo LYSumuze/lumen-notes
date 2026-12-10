@@ -1482,6 +1482,13 @@ kbd {
 /* ===== Android / Capacitor shell ======================================
    Capacitor applies the status-bar / gesture-bar insets itself; only the
    narrow-screen pairing controls and the bottom safe area need extra care. */
+
+/* WebView paints its default light-blue tap highlight on every control that
+   does not opt out, which reads as a stray blue block on tap. The property is
+   inherited, so one rule on the root covers every button, row and tab —
+   the phone UI already defines its own `:active` feedback. */
+html[data-platform="android"] { -webkit-tap-highlight-color: transparent; }
+
 html[data-platform="android"] .app { padding-bottom: env(safe-area-inset-bottom); }
 html[data-platform="android"] .base-row { flex-wrap: wrap; }
 html[data-platform="android"] .base-row .text-input { flex: 1 1 100%; min-width: 0; }
@@ -1955,7 +1962,9 @@ html[data-platform="android"] .toast-close {
   border-radius: 7px; color: var(--text-muted);
   -webkit-tap-highlight-color: transparent;
 }
-.m-toolbar button:active { background: var(--accent-soft); color: var(--accent); }
+/* No press background: a filled block under a 38px icon reads as a stray
+   coloured tile. The icon shifting to the accent colour is the feedback. */
+.m-toolbar button:active { color: var(--accent); }
 .m-toolbar > button.m-tb-fixed,
 .m-tb-cluster > button.m-tb-fixed { flex: 0 0 38px; width: 38px; min-width: 38px; }
 /* Vertical rules plus the top border read as a floating card. Keep the DOM
@@ -2185,9 +2194,7 @@ html[data-platform="android"] .m-panes .preview-inner {
 }
 .m-tb-sheet-row:last-child { border-bottom: 0; }
 .m-tb-levels + .m-tb-sheet-row { margin-top: 6px; }
-.m-tb-level:active, .m-tb-sheet-row:active {
-  background: var(--accent-soft); color: var(--accent);
-}
+.m-tb-level:active, .m-tb-sheet-row:active { color: var(--accent); }
 
 /* --- desktop labelled buttons + heading popover ------------------------ */
 .dtb-btn.labelled {
