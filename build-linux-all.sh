@@ -37,6 +37,14 @@ die()  { printf '\n[error] %s\n' "$*" >&2; exit 1; }
 # ELECTRON_RUN_AS_NODE 会让 Electron 以纯 Node 模式启动（没有 GUI）。
 unset NODE_OPTIONS PYTHONPATH PYTHONHOME ELECTRON_RUN_AS_NODE || true
 
+# 构建环境兼容：受限文件系统会拦截 copy_file_range，使 Node 的 fs.copyFileSync 抛 EPERM
+# （Vite 复制 public/ 与 electron-builder 打包都会触发）。注入兜底补丁：EPERM 时改用
+# read+write 完成复制。仅作用于构建进程，不进入产物、不改业务源码。
+COPYFILE_PATCH="$(pwd)/scripts/.copyfile-fallback.cjs"
+if [ -f "$COPYFILE_PATCH" ]; then
+  export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require=$COPYFILE_PATCH"
+fi
+
 # 选一个版本最高的 node（electron-builder 26 需要较新的 Node），
 # 同时让 python3 落到系统版本（某些 managed python 缺 encodings 模块）。
 pick_node() {
