@@ -90,6 +90,24 @@ export function setSession(v: string) {
   else storage.remove(LS_SESSION)
 }
 
+/** Desktop shell only: the window is served by the local service, so its sync
+ *  base must be this very origin. An older build let the user type a LAN
+ *  address into `lumen.base`; that value survives upgrades and would send every
+ *  request to an address this machine may no longer own — while the desktop UI
+ *  has no address field left to correct it. Returns true when it realigned. */
+export function adoptLocalBase(): boolean {
+  let origin = ''
+  try { origin = location.origin && location.origin !== 'null' ? location.origin : '' }
+  catch { return false }
+  if (!origin) return false
+  if (base.replace(/\/+$/, '') === origin) return false
+  base = origin
+  storage.set(LS_BASE, origin)
+  // A session belongs to the server that issued it; loopback needs none.
+  setSession('')
+  return true
+}
+
 function url(p: string) {
   return `${base}/${p.replace(/^\/+/, '')}`
 }

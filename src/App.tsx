@@ -21,7 +21,7 @@ import { renderMarkdown } from './lib/markdown'
 import { ScrollSync } from './lib/scrollSync'
 import { db } from './lib/db'
 import type { LocalDoc } from './lib/db'
-import { api, connectSync, clientId, getBase, hasConfiguredBase, setBase, setSession, normalizeBase } from './lib/sync'
+import { api, connectSync, clientId, getBase, hasConfiguredBase, setBase, setSession, normalizeBase, adoptLocalBase } from './lib/sync'
 import type { SyncConnection, PresenceInfo } from './lib/sync'
 import { bootstrapMirror, mergeTrees, pathsToTree, flattenTree, inScope, fetchUpdates, publishCloud } from './lib/syncEngine'
 import { drafts } from './lib/draft'
@@ -1331,6 +1331,15 @@ export default function App() {
 
   const boot = useCallback(async () => {
     mlog('boot', `start platform=${MOBILE ? 'android' : DESKTOP ? 'desktop' : 'web'} paired=${hasConfiguredBase()}`)
+    // Desktop is served by its own local service, so every request must target
+    // this window's origin. A stale `lumen.base` (the LAN address an older
+    // build let the user type) would black-hole health, /api/info and every
+    // write — and the address field is gone from the desktop UI. Repair it
+    // before the first probe, once per launch.
+    if (DESKTOP && adoptLocalBase()) {
+      updateSettings({ syncTarget: getBase() })
+      showToast('同步地址已归位到本机服务')
+    }
     // A phone with no granted SAF tree cannot read a single .md. Keep the
     // welcome picker in front until the user chooses a folder; onSelectVault
     // then re-runs boot() to establish the WS link and load the notes.
@@ -1410,7 +1419,7 @@ export default function App() {
       }
       // 'cancel': leave the draft parked for the next launch.
     }
-  }, [showToast, refreshLocalStats, askDraftChoice])
+  }, [showToast, refreshLocalStats, askDraftChoice, updateSettings])
 
   const reconnect = useCallback(async (raw: string) => {
     let target: string
