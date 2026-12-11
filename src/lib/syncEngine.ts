@@ -63,8 +63,18 @@ export function sortTree(nodes: TreeNode[], mode: TreeSort): TreeNode[] {
 }
 
 export function pathsToTree(paths: string[]): TreeNode[] {
+  return entriesToTree(paths.map((path) => ({ path })))
+}
+
+/**
+ * Like pathsToTree, but keeps the size/mtime reported by the native SAF walk.
+ * The phone's sort modes (recent / oldest / size) need these numbers: a tree
+ * built from bare paths has no metadata and every numeric mode silently falls
+ * back to name order. Call this with the entries returned by listNotes().
+ */
+export function entriesToTree(entries: { path: string; size?: number; mtime?: number }[]): TreeNode[] {
   const root: TreeNode[] = []
-  for (const path of paths) {
+  for (const { path, size, mtime } of entries) {
     const parts = path.split('/')
     let list = root
     for (let i = 0; i < parts.length - 1; i++) {
@@ -74,7 +84,7 @@ export function pathsToTree(paths: string[]): TreeNode[] {
       list = folder.children!
     }
     if (!list.some((n) => n.type === 'file' && n.path === path)) {
-      list.push({ name: parts[parts.length - 1], path, type: 'file' })
+      list.push({ name: parts[parts.length - 1], path, type: 'file', size, mtime })
     }
   }
   const sort = (nodes: TreeNode[]) => {

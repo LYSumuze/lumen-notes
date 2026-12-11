@@ -23,14 +23,14 @@ import { db } from './lib/db'
 import type { LocalDoc } from './lib/db'
 import { api, connectSync, clientId, getBase, hasConfiguredBase, setBase, setSession, setPeerDeviceId, normalizeBase, adoptLocalBase } from './lib/sync'
 import type { SyncConnection, PresenceInfo } from './lib/sync'
-import { bootstrapMirror, mergeTrees, pathsToTree, flattenTree, inScope, fetchUpdates, publishCloud } from './lib/syncEngine'
+import { bootstrapMirror, mergeTrees, pathsToTree, entriesToTree, flattenTree, inScope, fetchUpdates, publishCloud } from './lib/syncEngine'
 import { drafts } from './lib/draft'
 import { readTreeCache, writeTreeCache, clearTreeCache } from './lib/treeCache'
 import { mlog, logLines } from './lib/mlog'
 import { fnv1a } from './lib/hash'
 import { fsAccess, downloadFile } from './lib/fsAccess'
 import { isDesktopApp, isNativeApp, chooseVault, acceptVault, bridge, isWebBrowser, deviceLabel, isFirstRun, showWelcomeOnLaunch, listVaults, selectVault, createVault, onAskClose, onAskQuit, onAskCloseWindow, resolveClose, resolveCloseWindow, osPlatform, hasSystemTray } from './native/platform'
-import { isAndroidNative, androidVaultConfigured, parsePairLink, LumenScan, readAndroidClipboard, setAndroidStatusBarStyle } from './native/androidBridge'
+import { isAndroidNative, androidVaultConfigured, parsePairLink, LumenScan, readAndroidClipboard, setAndroidStatusBarStyle, androidVaultPath } from './native/androidBridge'
 import { MobileShell } from './mobile/MobileShell'
 import type { MobileSheet, MobileTab } from './mobile/MobileShell'
 import { VIEWPORT_RESIZE_EVENT } from './mobile/useViewportHeight'
@@ -1054,7 +1054,7 @@ export default function App() {
       // listNotes() is the native cursor walk that skips .lumen-vcs /
       // .lumen-history / img and is cached across boot's mirror + tree pass.
       // Fall back to the full walk on shells that predate listNotes.
-      let files: { path: string }[] = []
+      let files: { path: string; size?: number; mtime?: number }[] = []
       // The display name is another bridge round trip; it must not sit between
       // the listing and the first painted row.
       const vaultNameTask = bridge.getVault().catch(() => '')
@@ -1062,15 +1062,17 @@ export default function App() {
         try { files = fs.listNotes ? await fs.listNotes() : await fs.listFiles() }
         catch { files = await fs.listFiles().catch(() => []) }
       }
-      const paths = files
-        .map((f) => f.path)
-        .filter((p) => /\.(md|markdown|txt)$/i.test(p) && !p.startsWith('.') && !p.includes('/.'))
-        .filter((p) => inScope(p, scope))
+      // Keep size/mtime on the rows: the phone's recent/oldest/size sort modes
+      // read those fields, and dropping them made all four modes fall back to
+      // name order (looked like the sort button did nothing).
+      const entries = files
+        .filter((f) => /\.(md|markdown|txt)$/i.test(f.path) && !f.path.startsWith('.') && !f.path.includes('/.'))
+        .filter((f) => inScope(f.path, scope))
       // Rows first. The display name is cosmetic and used to sit between the
       // listing and the first painted row, delaying the notes tab by a whole
       // native round trip.
-      applyTree(pathsToTree(paths))
-      writeTreeCache(paths)
+      applyTree(entriesToTree(entries))
+      writeTreeCache(entries.map((f) => f.path))
       void vaultNameTask.then((n) => setVaultName(n || '手机仓库'))
       return
     }
@@ -1171,7 +1173,11 @@ export default function App() {
     const path = (dir ? `${dir}/` : '') + name
     try {
       if (DESKTOP) await api.mkdir(path)
-      // 手机 / 网页副本的目录由笔记路径自动生成，不需要额外建文件夹。
+      else if (hasMobileVault() && bridge.vaultFs?.mkdir) {
+        // SAF note walks skip empty folders, so an explicit mkdir is required
+        // for the new folder to be visible before it holds any note.
+        await bridge.vaultFs.mkdir(path)
+      }
       await latest.current.refreshTree()
     } catch (e: any) { showToast('创建失败：' + e.message) }
   }, [prompt, showToast])
@@ -2182,11 +2188,12 @@ export default function App() {
    * `.log` is deliberately outside the .md / .markdown / .txt note filter, so
    * the file never shows up in the notes list or in a sync round.
    */
-  const exportLog = useCallback(async (): Promise<{ path: string; degraded?: boolean }> => {
+  const exportLog = useCallback(async (): Promise<{ path: string; copyPath?: string; degraded?: boolean }> => {
     const fs = bridge.vaultFs
     if (!MOBILE || !fs?.writeFile) {
       const r = await api.report()
-      return { path: r.path, degraded: r.degraded }
+      // Desktop path is already absolute; expose it explicitly as copyPath.
+      return { path: r.path, copyPath: r.path, degraded: r.degraded }
     }
     const d = new Date()
     const p = (n: number, w = 2) => String(n).padStart(w, '0')
@@ -2217,15 +2224,20 @@ export default function App() {
       throw e
     }
     mlog('export', `saved ${name} (${lines.length} lines)`)
-    return { path: name }
+    // SAF stores the file under the vault root; build a real path for the
+    // "copy path" action. Fall back to the vault display name when the
+    // provider exposes no real path (cloud / download provider).
+    const root = await androidVaultPath()
+    const copyPath = root ? `${root.replace(/\/+$/, '')}/${name}` : name
+    return { path: name, copyPath }
   }, [])
 
   const mobileExportLog = useCallback(async () => {
     try {
       const r = await exportLog()
       showToast('日志已保存到仓库：' + r.path, {
-        label: '复制文件名',
-        run: () => { void navigator.clipboard?.writeText(r.path) },
+        label: '复制文件路径',
+        run: () => { void navigator.clipboard?.writeText(r.copyPath || r.path) },
       })
     } catch (e: any) { showToast('导出日志失败：' + (e?.message || '未知错误')) }
   }, [exportLog, showToast])
@@ -2852,8 +2864,6 @@ export default function App() {
           <button className={mode === 'source' ? 'active' : ''} title="仅源码" onClick={() => setViewMode('source')}><Icon name="edit" size={18} /></button>
           <button className={mode === 'split' ? 'active' : ''} title="分屏：源码 + 阅读" onClick={() => setViewMode('split')}><Icon name="split" size={18} /></button>
           <button className={mode === 'reading' ? 'active' : ''} title="仅阅读" onClick={() => setViewMode('reading')}><Icon name="book" size={18} /></button>
-          <div className="ribbon-sep" />
-          <button title="新建笔记" onClick={() => newFile()}><Icon name="plus" size={18} /></button>
           <div className="ribbon-sep" />
           <button title={`命令面板 (${formatShortcut('Mod+P')})`} onClick={() => setPalette({ open: true, mode: 'commands' })}><Icon name="command" size={18} /></button>
           <button className={syncStatus.queued ? 'has-flag' : ''} data-tip={`同步当前笔记到本设备云仓库 (${formatShortcut('Mod+Alt+S')})`} onClick={() => void syncCurrent()}><Icon name="sync" size={18} />{syncStatus.queued > 0 && <i className="btn-dot" />}</button>

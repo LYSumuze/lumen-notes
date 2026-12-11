@@ -30,6 +30,9 @@ export interface VaultFs {
   listNotes?: () => Promise<{ path: string; size?: number; mtime?: number }[]>
   readFile: (path: string) => Promise<string>
   writeFile: (path: string, content: string) => Promise<void>
+  /** Create a folder (and missing parents). Android SAF needs an explicit mkdir
+   *  because empty folders do not appear in the note walk. */
+  mkdir?: (path: string) => Promise<void>
   removeFile: (path: string) => Promise<void>
   /** Binary attachments in img/; Android's SAF layer must implement these. */
   readBinary?: (path: string) => Promise<ArrayBuffer>

@@ -147,6 +147,39 @@ public class LumenVaultPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** Best-effort real filesystem path of the vault root, for the exported
+     *  diagnostic log. SAF only hands out a tree URI; for the common external
+     *  storage provider (primary / an SD-card volume) the document id encodes
+     *  the volume and relative path, which maps to a real path below. Other
+     *  providers (cloud, Downloads provider) have no real path — return empty
+     *  and let the caller fall back to the vault display name. */
+    @PluginMethod
+    public void getVaultPath(PluginCall call) {
+        JSObject ret = new JSObject();
+        try {
+            Uri tree = requireTreeUri();
+            String provider = tree.getHost();
+            if (provider == null || !provider.contains("externalstorage")) {
+                ret.put("path", "");
+                call.resolve(ret);
+                return;
+            }
+            String docId = DocumentsContract.getTreeDocumentId(tree);
+            if (docId == null) docId = "";
+            int colon = docId.indexOf(':');
+            String volume = colon >= 0 ? docId.substring(0, colon) : "primary";
+            String rel = colon >= 0 ? docId.substring(colon + 1) : docId;
+            String base = "primary".equals(volume)
+                    ? "/storage/emulated/0"
+                    : "/storage/" + volume;
+            String full = rel.isEmpty() ? base : base + "/" + rel;
+            ret.put("path", full.replace('\\', '/'));
+        } catch (Exception e) {
+            ret.put("path", "");
+        }
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void chooseVault(PluginCall call) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
@@ -215,6 +248,26 @@ public class LumenVaultPlugin extends Plugin {
             cur = next;
         }
         return cur;
+    }
+
+    /** Create a folder (and any missing parents) under the vault root. SAF has
+     *  no notion of an empty folder in its note walk, so an explicit mkdir is
+     *  the only way the phone can create one before it holds any notes. */
+    @PluginMethod
+    public void mkdir(PluginCall call) {
+        try {
+            String path = clean(call.getString("path"));
+            DocumentFile parent = parentOf(path, true);
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            DocumentFile dir = parent.findFile(name);
+            if (dir == null) {
+                dir = parent.createDirectory(name);
+            }
+            if (dir == null || !dir.isDirectory()) throw new IOException("无法创建文件夹：" + name);
+            call.resolve();
+        } catch (Exception e) {
+            reject(call, e);
+        }
     }
 
     private static String mimeOf(String name) {

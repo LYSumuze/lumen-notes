@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import QRCode from 'qrcode'
 import { Icon } from './Icons'
 import { formatShortcut } from '../lib/commands'
-import { revealPath, chooseVault, hasSystemTray } from '../native/platform'
+import { chooseVault, hasSystemTray } from '../native/platform'
 import { isAndroidNative, LumenScan, readAndroidClipboard } from '../native/androidBridge'
 import type { CommandDef, Device, PeerLinkStatus, SyncInfo, SyncScope, ThemeName, TreeSort, VaultSort } from '../types'
 import { CONFIGURABLE_ACTIONS, DEFAULT_TOOLBAR, MORE_ID, normalizeToolbar } from '../lib/toolbar'
@@ -69,7 +69,7 @@ interface Props {
    *  path and is empty whenever the two are not paired. */
   vaultName?: string
   /** Builds the diagnostic report where this platform can actually store it. */
-  onExportLog: () => Promise<{ path: string; degraded?: boolean }>
+  onExportLog: () => Promise<{ path: string; copyPath?: string; degraded?: boolean }>
   onToast: (text: string, action?: { label: string; run: () => void }) => void
   onVaultChanged: () => void
   /** Desktop: open the native folder picker. Web: disabled (explained in UI). */
@@ -214,17 +214,17 @@ export function SyncPanel(props: Props) {
     try {
       const r = await props.onExportLog()
       setLastReport(r.path)
-      const run = () => {
-        if (props.isDesktop) void revealPath(r.path).catch(() => {})
-        else copy(r.path)
-      }
+      // Every platform copies the full path. Desktop paths are absolute already;
+      // phone copyPath is the real storage path under the SAF vault root.
+      const copyTarget = r.copyPath || r.path
+      const run = () => copy(copyTarget)
       props.onToast(
         r.degraded
           ? `安装目录不可写，报告已保存到：${r.path}`
           : mobile
             ? `日志已保存到仓库：${r.path}`
             : `诊断报告已生成：${r.path}`,
-        { label: props.isDesktop ? '打开所在文件夹' : mobile ? '复制文件名' : '复制路径', run },
+        { label: '复制文件路径', run },
       )
     } catch (e: any) {
       props.onToast('导出日志失败：' + (e?.message || '未知错误'))

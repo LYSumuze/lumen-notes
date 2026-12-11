@@ -21,7 +21,9 @@ interface LumenVaultPlugin {
   listNotes(): Promise<{ files: VaultEntry[] }>
   readFile(o: { path: string }): Promise<{ content: string }>
   writeFile(o: { path: string; content: string }): Promise<void>
+  mkdir(o: { path: string }): Promise<void>
   removeFile(o: { path: string }): Promise<void>
+  getVaultPath(): Promise<{ path: string }>
   readBinary(o: { path: string }): Promise<{ base64: string }>
   writeBinary(o: { path: string; base64: string }): Promise<void>
   removeBinary(o: { path: string }): Promise<void>
@@ -37,6 +39,14 @@ export const LumenScan = registerPlugin<LumenScanPlugin>('LumenScan')
 
 export const isAndroidNative = () =>
   Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android'
+
+/** Best-effort real storage path of the SAF vault, for the exported log.
+ *  Empty when the provider has no real path (cloud / download provider). */
+export const androidVaultPath = async (): Promise<string> => {
+  if (!isAndroidNative()) return ''
+  try { return (await LumenVault.getVaultPath()).path || '' }
+  catch { return '' }
+}
 
 /** WebView clipboard permissions are unreliable; the native plugin reads it. */
 export const readAndroidClipboard = async (): Promise<string> => {
@@ -117,6 +127,9 @@ const androidVaultFs: VaultFs = {
   writeFile: async (path, content) => {
     await LumenVault.writeFile({ path, content })
     invalidateNotes()
+  },
+  mkdir: async (path) => {
+    await LumenVault.mkdir({ path })
   },
   removeFile: async (path) => {
     await LumenVault.removeFile({ path })
