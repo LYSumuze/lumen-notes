@@ -60,6 +60,16 @@ export interface Device {
   lastSeen: number
 }
 
+/** 电脑↔电脑链路的连接状态（本机服务主动连到另一台电脑）。 */
+export interface PeerLinkStatus {
+  linked: boolean
+  connected: boolean
+  url: string
+  remoteName: string
+  lastSync: number
+  error: string
+}
+
 export interface SyncInfo {
   port: number
   urls: string[]

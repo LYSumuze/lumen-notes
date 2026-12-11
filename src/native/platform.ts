@@ -82,8 +82,14 @@ export interface NativeFileBridge {
   onOpenPath?: (cb: (path: string) => void) => () => void
   /** 主进程在用户点关闭时询问渲染层如何处理（桌面端）。 */
   onAskClose?: (cb: () => void) => () => void
+  /** 主进程在 ⌘Q 时询问渲染层：只做未保存检查。 */
+  onAskQuit?: (cb: () => void) => () => void
+  /** 主进程在 ⌘W 时询问渲染层：只做未保存检查（只关窗口，不托盘/退出）。 */
+  onAskCloseWindow?: (cb: () => void) => () => void
   /** 告诉主进程关闭意图：tray=最小化到托盘，quit=退出，cancel=撤销关闭。 */
   resolveClose?: (action: 'tray' | 'quit' | 'cancel') => Promise<unknown>
+  /** 告诉主进程未保存检查已通过：真正关闭窗口（⌘W）。 */
+  resolveCloseWindow?: () => Promise<unknown>
   /** 真实 process.platform（桌面端）；UI 不再从 userAgent 猜操作系统。 */
   osPlatform?: string
   /** 托盘图标是否真的可见（不是仅构造了 Tray 对象）。 */
@@ -107,7 +113,10 @@ interface DesktopBridge {
   onCommand?: (cb: (id: string) => void) => () => void
   onOpenPath?: (cb: (path: string) => void) => () => void
   onAskClose?: (cb: () => void) => () => void
+  onAskQuit?: (cb: () => void) => () => void
+  onAskCloseWindow?: (cb: () => void) => () => void
   resolveClose?: (action: 'tray' | 'quit' | 'cancel') => Promise<unknown>
+  resolveCloseWindow?: () => Promise<unknown>
   osPlatform?: string
   hasTray?: boolean
 }
@@ -171,7 +180,10 @@ function detect(): NativeFileBridge {
     onCommand: d.onCommand,
     onOpenPath: d.onOpenPath,
     onAskClose: d.onAskClose,
+    onAskQuit: d.onAskQuit,
+    onAskCloseWindow: d.onAskCloseWindow,
     resolveClose: (a) => d.resolveClose?.(a) ?? Promise.resolve(),
+    resolveCloseWindow: () => d.resolveCloseWindow?.() ?? Promise.resolve(),
     osPlatform: d.osPlatform,
     hasTray: d.hasTray,
   }
@@ -192,10 +204,23 @@ export const createVault = () => bridge.createVault?.() ?? Promise.resolve(null)
 export const acceptVault = () => bridge.acceptVault?.()
 /** 主进程在用户点关闭时询问渲染层；返回取消监听的函数。 */
 export const onAskClose = (cb: () => void) => bridge.onAskClose?.(cb) ?? (() => {})
+/** 主进程在 ⌘Q 时询问渲染层（只做未保存检查）。 */
+export const onAskQuit = (cb: () => void) => bridge.onAskQuit?.(cb) ?? (() => {})
+/** 主进程在 ⌘W 时询问渲染层（只做未保存检查；只关窗口，不托盘/退出）。 */
+export const onAskCloseWindow = (cb: () => void) => bridge.onAskCloseWindow?.(cb) ?? (() => {})
 /** 告诉主进程关闭意图。 */
 export const resolveClose = (action: 'tray' | 'quit' | 'cancel') => bridge.resolveClose?.(action) ?? Promise.resolve()
+/** 告诉主进程未保存检查已通过：真正关闭窗口（⌘W）。 */
+export const resolveCloseWindow = () => bridge.resolveCloseWindow?.() ?? Promise.resolve()
 /** 真实操作系统标识；非桌面端返回空串。 */
 export const osPlatform = () => bridge.osPlatform || ''
+/** Whether the current platform is macOS, from the shell's real process.platform
+ *  when available (desktop), falling back to UA for the web preview. */
+export const isMacOS = (): boolean => {
+  const p = osPlatform()
+  if (p) return p === 'darwin'
+  return typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
+}
 /** 托盘图标是否真的可见；非桌面端一律 false。 */
 export const hasSystemTray = () => (isDesktopApp() && bridge.hasTray) || false
 /** Fresh install: the Welcome overlay should open on its vault-picker step. */

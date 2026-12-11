@@ -55,14 +55,43 @@ let VAULT = process.env.LUMEN_VAULT
     : DEFAULT_VAULT
 
 const IS_WINDOWS = process.platform === 'win32'
-/** 大小写敏感文件系统可以同时存在 Note.md 和 note.md。 */
-const CASE_SENSITIVE_FS = process.platform === 'linux'
+/** 大小写敏感文件系统可以同时存在 Note.md 和 note.md。
+ *  不能只看 process.platform：macOS 的 APFS 默认不敏感，但可格式化为敏感；
+ *  Linux 通常敏感，但也有不敏感的挂载。改为在目标目录写探针实测并缓存。 */
+const caseSensitivityCache = new Map()
+function isCaseSensitive(dir) {
+  const key = path.resolve(dir)
+  if (caseSensitivityCache.has(key)) return caseSensitivityCache.get(key)
+  let sensitive = process.platform === 'linux' // 探测失败时的保守回退
+  try {
+    fs.mkdirSync(key, { recursive: true })
+    // 只把「文件名」转大写，目录名保持原样，否则 /Users/... 也会一起被改坏。
+    const probe = path.join(key, '.lumen-caseprobe-lowercase')
+    const upper = path.join(key, '.LUMEN-CASEPROBE-LOWERCASE')
+    try { fs.unlinkSync(probe) } catch { /* 清理上次残留 */ }
+    fs.writeFileSync(probe, '')
+    try {
+      fs.accessSync(upper, fs.constants.F_OK)
+      sensitive = false // 大写拼写也能访问到同一文件 → 文件系统不区分大小写
+    } catch {
+      sensitive = true // 大写是一个不存在的文件 → 区分大小写
+    }
+    try { fs.unlinkSync(probe) } catch { /* best effort */ }
+  } catch { /* 保留平台回退 */ }
+  caseSensitivityCache.set(key, sensitive)
+  return sensitive
+}
 /** chokidar 无法监视整个仓库时非空；通过 /health、WS 和报告告知前端。 */
 let watcherDegraded = ''
 
 const PORT = Number(process.env.LUMEN_PORT || 18740)
 const HOST = process.env.LUMEN_HOST || '0.0.0.0'
-const PAIR_TOKEN = crypto.randomBytes(12).toString('hex')
+// 配对码：6 位数字，方便手输；二维码/链接照常携带它。每次服务启动轮换。
+const PAIR_TOKEN = String(crypto.randomInt(0, 1000000)).padStart(6, '0')
+// 电脑↔电脑链路令牌：持久保存，供两台电脑重启后自动重连（短码会轮换）。
+const savedLink = readConfig().linkToken
+const LINK_TOKEN = savedLink || crypto.randomBytes(16).toString('hex')
+if (!savedLink) writeConfig({ linkToken: LINK_TOKEN })
 const PAIR_MODE = process.env.LUMEN_PAIR !== '0'
 // Optional whitelist: LUMEN_STORAGE_ROOTS="D:\Notes;E:\Docs" (path.delimiter).
 // Empty = any non-system folder is allowed, which is what most users want.
@@ -474,14 +503,14 @@ function normalizeRelInput(rel) {
 /** 大小写敏感文件系统可同时存在 Note.md 与 note.md：
  *  跨设备同步时另一台会当成同一篇，创建/重命名前要拦住。 */
 function caseClashError(abs) {
-  if (!CASE_SENSITIVE_FS) return null
   try {
     const dir = path.dirname(abs)
+    if (!isCaseSensitive(dir)) return null
     const base = path.basename(abs)
     const lower = base.toLowerCase()
     const hit = fs.readdirSync(dir).find((n) => n !== base && n.toLowerCase() === lower)
     if (hit) return Object.assign(new Error(
-      `仓库里已有仅大小写不同的「${hit}」。Linux 区分大小写，跨设备同步会当成另一篇笔记；请先重命名其中一份。`), { status: 409 })
+      `仓库里已有仅大小写不同的「${hit}」。当前磁盘区分大小写，跨设备同步会当成两篇笔记；请先重命名其中一份。`), { status: 409 })
   } catch { /* 目录尚不存在：无冲突 */ }
   return null
 }
@@ -1004,7 +1033,8 @@ app.get('/health', (_req, res) =>
 // Public: the pairing handshake itself must be reachable before a session exists.
 app.post('/api/pair', (req, res) => {
   const { token, name } = req.body || {}
-  if (PAIR_MODE && token !== PAIR_TOKEN) {
+  // 6 位短码（手机扫码/手输）或持久链路令牌（电脑间自动重连）都可通过配对。
+  if (PAIR_MODE && String(token) !== PAIR_TOKEN && String(token) !== LINK_TOKEN) {
     return res.status(403).json({ error: '配对码无效或已过期，请在电脑上重新打开同步面板刷新二维码' })
   }
   const id = crypto.randomUUID()
@@ -1021,7 +1051,7 @@ app.post('/api/pair', (req, res) => {
   sessions.set(session, { id, device })
   broadcast({ type: 'devices', devices: deviceList() })
   log('info', 'pair', '设备已配对：' + device.name)
-  res.json({ session, device, pairToken: PAIR_TOKEN })
+  res.json({ session, device, pairToken: PAIR_TOKEN, linkToken: LINK_TOKEN })
 })
 
 app.get('/api/info', (req, res) => {
@@ -1034,6 +1064,7 @@ app.get('/api/info', (req, res) => {
     urls,
     primaryUrl: urls[0] || `http://127.0.0.1:${PORT}`,
     pairToken: PAIR_TOKEN,
+    linkToken: LINK_TOKEN,
     pairRequired: PAIR_MODE,
     vault: VAULT,
     devices: deviceList(),
@@ -1042,6 +1073,28 @@ app.get('/api/info', (req, res) => {
     hiddenFolder: HISTORY_FOLDER,
     desktop: process.env.LUMEN_DESKTOP === '1',
   })
+})
+
+/* 电脑↔电脑链路端点（注册在 catch-all 之前）。 */
+app.get('/api/peer-link/status', (_req, res) => res.json(linkStatus()))
+app.post('/api/peer-link/connect', async (req, res) => {
+  try {
+    const url = String(req.body?.url || '').trim()
+    const code = String(req.body?.code || '').trim()
+    if (!url || !code) return res.status(400).json({ error: '请填写对方地址和配对码' })
+    res.json(await startLink(url, code, String(req.body?.name || os.hostname()).slice(0, 40)))
+  } catch (e) { res.status(400).json({ error: e?.message || '连接失败' }) }
+})
+app.get('/api/peer-link/snapshot', async (req, res) => {
+  if (!isAuthorized(req)) return res.status(401).json({ error: 'unpaired' })
+  try {
+    res.json(await localCloudSnapshot(LINK_TOKEN, String(readConfig().linkName || os.hostname())))
+  } catch (e) { res.status(500).json({ error: e?.message || '读取快照失败' }) }
+})
+app.post('/api/peer-link/disconnect', (_req, res) => { stopLink(); res.json({ ok: true }) })
+app.post('/api/peer-link/sync', async (_req, res) => {
+  await Promise.all([linkPublish(), linkPullPeers()])
+  res.json(linkStatus())
 })
 
 app.get('/api/devices', (req, res) => {
@@ -2232,6 +2285,8 @@ async function convergeVault(selfId) {
 /** 拉取：整仓扫描 + 自动处理无争议项，返回需要用户裁决的差异列表。 */
 app.post('/api/versions/converge', async (req, res) => {
   try {
+    // 拉取前先与相连的另一台电脑交换一轮快照，保证收敛看到的是最新对端数据。
+    if (linkState.connected) await Promise.all([linkPublish(), linkPullPeers()])
     const selfId = String(req.body?.selfId || '')
     const out = await convergeVault(selfId)
     res.json(out)
@@ -2564,10 +2619,14 @@ function onlinePeerIds(includeLocal = false) {
   const ids = new Set()
   for (const ws of wss.clients) {
     if (ws.readyState !== WebSocket.OPEN || ws.allowed !== true) continue
+    // 已配对设备凭 deviceId 计入在线，与传输是回环还是局域网无关（电脑↔
+    // 电脑链路可能走回环，手机走局域网）；渲染层外壳 clientId 仍仅限本机。
+    if (ws.deviceId) ids.add(ws.deviceId)
     if (ws.isLocal && !includeLocal) continue
     if (ws.clientId) ids.add(ws.clientId)
-    if (ws.deviceId) ids.add(ws.deviceId)
   }
+  // 电脑↔电脑链路：对方服务是「在线对端」，即使它没有反向连回本机的 WS。
+  for (const id of linkPeerIds) ids.add(id)
   return ids
 }
 
@@ -2662,6 +2721,309 @@ async function restartWatcher() {
 }
 
 startWatcher()
+
+/* ------------------------------------------------------- computer ↔ computer link
+ * 两台各自独立仓库的电脑互相同步，走的是和手机完全相同的协议：
+ *   配对拿 session → WS 登记为在线设备 → 发布本设备云快照 → 收敛。
+ * 区别只在「谁连谁」：手机 renderer 连电脑；这里由本机服务代替 renderer，
+ * 主动连到对方服务，并把对方快照注入本机 peerCloud，收敛仍在各自本机执行。
+ * 这样两台界面都守着 127.0.0.1，不碰那个会把界面搞乱的地址框。
+ */
+const LINK_CONFIG_KEY = 'peerLink'
+// 通过链路注入的对端快照，收敛时要视作「在线」，否则 convergeVault 会跳过它们。
+const linkPeerIds = new Set()
+const linkState = {
+  url: '', name: '', session: '', deviceId: '', remoteName: '',
+  ws: null, retry: null, connected: false, lastSync: 0, lastError: '',
+  publishing: false, remoteLinkId: '',
+}
+
+function saveLink(patch) {
+  const cur = readConfig()[LINK_CONFIG_KEY] || {}
+  writeConfig({ [LINK_CONFIG_KEY]: { ...cur, ...patch } })
+}
+function clearLinkConfig() { writeConfig({ [LINK_CONFIG_KEY]: null }) }
+
+function linkStatus() {
+  return {
+    linked: !!linkState.url,
+    connected: !!linkState.connected,
+    url: linkState.url,
+    remoteName: linkState.remoteName,
+    lastSync: linkState.lastSync || 0,
+    error: linkState.lastError || '',
+  }
+}
+
+/** 本机云仓库快照，格式与前端 publishCloud 完全一致，直接喂给对方的 publish 端点。 */
+async function localCloudSnapshot(selfId, selfName) {
+  const { files } = await apiManifestLocal()
+  const docs = []
+  for (const f of files) {
+    try {
+      const state = await readVersions(f.path)
+      const head = state.cloud?.versions?.[0]
+      if (!head) continue
+      docs.push({
+        path: f.path, hash: fnv1a(String(head.content ?? '')), content: String(head.content ?? ''),
+        at: Number(head.at || 0), baseHash: String(state.baseHash || ''),
+      })
+    } catch { /* skip a note that cannot be read right now */ }
+  }
+  const graves = await localTombstones()
+  let assets = [], assetTombstones = []
+  try {
+    assets = await scanAssets()
+    const g = await readAssetTombstones()
+    assetTombstones = Object.entries(g).map(([p, t]) => ({
+      path: p, at: Number(t?.at || 0), hash: String(t?.hash || ''), deviceId: String(t?.deviceId || ''),
+    }))
+  } catch { /* older service */ }
+  return { deviceId: selfId, deviceName: selfName, docs, tombstones: graves, assets, assetTombstones }
+}
+
+async function apiManifestLocal() {
+  const files = walkFiles(await walk(VAULT))
+  const items = []
+  for (const f of files) {
+    try {
+      const st = await fsp.stat(safeResolve(f.path))
+      items.push({ path: f.path, hash: '', size: st.size, mtime: Math.round(st.mtimeMs) })
+    } catch { /* gone */ }
+  }
+  return { files: items }
+}
+
+function linkUrl() {
+  const ips = lanIps()
+  return ips.length ? `http://${ips[0]}:${PORT}` : `http://127.0.0.1:${PORT}`
+}
+
+/** 用对方的链路令牌/短码配对，拿到 session 与对方分配给本机的 device id。 */
+async function linkPair(url, token, name) {
+  const res = await fetch(`${url}/api/pair`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token, name }), signal: AbortSignal.timeout(8000),
+  })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data?.error || '配对失败')
+  return data
+}
+
+/** 把本机云快照发布到对方服务（等价于前端 publishCloud 的双向交换一半）。 */
+async function linkPublish() {
+  if (!linkState.connected || linkState.publishing || !linkState.session) return
+  linkState.publishing = true
+  try {
+    // 附件二进制先送到对方的「邮局」（内存），只传列表进 JSON。
+    const snap = await localCloudSnapshot(linkState.deviceId, linkState.name)
+    const url = linkState.url
+    try {
+      for (const a of snap.assets) {
+        const buf = await fsp.readFile(assetSafeResolve(a.path)).catch(() => null)
+        if (!buf) continue
+        await fetch(`${url}/api/asset/peer?path=${encodeURIComponent(a.path)}&deviceId=${encodeURIComponent(linkState.deviceId)}&mtime=${a.mtime}`, {
+          method: 'PUT', headers: { 'Content-Type': 'application/octet-stream', 'X-Lumen-Session': linkState.session },
+          body: buf, signal: AbortSignal.timeout(15000),
+        })
+      }
+    } catch { /* 附件失败不阻断笔记同步 */ }
+    const res = await fetch(`${url}/api/versions/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Lumen-Session': linkState.session },
+      body: JSON.stringify(snap), signal: AbortSignal.timeout(15000),
+    })
+    if (!res.ok) throw new Error('发布被拒绝：' + res.status)
+    linkState.lastSync = now()
+    linkState.lastError = ''
+  } catch (e) {
+    linkState.lastError = e && e.message ? e.message : String(e)
+    log('warn', 'link', '发布失败：' + linkState.lastError)
+  } finally {
+    linkState.publishing = false
+  }
+}
+
+/** 从对方拉取在线设备快照，注入本机 peerCloud；deviceId 用对方服务看到的那台设备。 */
+async function linkPullPeers() {
+  if (!linkState.connected || !linkState.session) return
+  // 先取对方「本机仓库」的云快照：这是对方自己的笔记，与手机流程里
+  // 电脑 renderer 发布自己快照是同一份数据。用对方的稳定链路 id 登记为对端。
+  try {
+    const r = await fetch(`${linkState.url}/api/peer-link/snapshot`, {
+      headers: { 'X-Lumen-Session': linkState.session }, signal: AbortSignal.timeout(12000),
+    })
+    if (r.ok) {
+      const snap = await r.json()
+      const id = String(snap?.deviceId || linkState.remoteLinkId || '')
+      const docs = new Map(), graves = new Map()
+      for (const d of snap.docs || []) docs.set(String(d.path), {
+        hash: String(d.hash || ''), content: String(d.content ?? ''),
+        at: Number(d.at || 0), baseHash: String(d.baseHash || ''),
+      })
+      for (const t of snap.tombstones || []) graves.set(String(t.path), {
+        at: Number(t.at || 0), deviceId: String(t.deviceId || id),
+      })
+      if (id && id !== linkState.deviceId) {
+        peerCloud.set(id, {
+          deviceId: id, deviceName: String(snap.deviceName || linkState.remoteName || '另一台电脑'),
+          at: now(), docs, tombstones: graves, hasAssets: Array.isArray(snap.assets),
+          assets: new Map(), assetTombstones: new Map(), fromLink: true,
+        })
+        linkPeerIds.add(id)
+      }
+    }
+  } catch { /* 对方服务较旧或暂时不可用 */ }
+  try {
+    const res = await fetch(`${linkState.url}/api/versions/peers`, {
+      headers: { 'X-Lumen-Session': linkState.session }, signal: AbortSignal.timeout(12000),
+    })
+    if (!res.ok) return
+    const { peers = [] } = await res.json()
+    for (const p of peers) {
+      const id = String(p?.deviceId || '')
+      // 不把「对方看到的我自己」当成对端，否则收敛会拿自己跟自己比。
+      if (!id || id === linkState.deviceId) continue
+      const map = new Map()
+      for (const d of p.docs || []) map.set(String(d.path), {
+        hash: String(d.hash || ''), content: String(d.content ?? ''),
+        at: Number(d.at || 0), baseHash: String(d.baseHash || ''),
+      })
+      const graves = new Map()
+      for (const t of p.tombstones || []) graves.set(String(t.path), {
+        at: Number(t.at || 0), deviceId: String(t.deviceId || id),
+      })
+      const assets = new Map(), assetTombs = new Map()
+      for (const a of p.assets || []) assets.set(String(a.path), {
+        hash: String(a.hash || ''), size: Number(a.size || 0), mtime: Number(a.mtime || 0), at: now(),
+      })
+      for (const t of p.assetTombstones || []) assetTombs.set(String(t.path), {
+        at: Number(t.at || 0), hash: String(t.hash || ''), deviceId: String(t.deviceId || id),
+      })
+      // 附件字节：对方的 /api/asset/peer 读的是它内存中 deviceId 对应的邮局，
+      // 这里按快照里的设备 id 归并到本机同名邮局，收敛时即可取用。
+      for (const a of assets.keys()) {
+        try {
+          const r = await fetch(`${linkState.url}/api/asset/peer?path=${encodeURIComponent(a)}&deviceId=${encodeURIComponent(id)}`, {
+            headers: { 'X-Lumen-Session': linkState.session }, signal: AbortSignal.timeout(12000),
+          })
+          if (r.ok) putPeerAsset(id, a, Buffer.from(await r.arrayBuffer()))
+        } catch { /* 单个附件失败跳过 */ }
+      }
+      peerCloud.set(id, {
+        deviceId: id, deviceName: String(p.deviceName || id), at: now(),
+        docs: map, tombstones: graves, hasAssets: !!p.hasAssets,
+        assets, assetTombstones: assetTombs, fromLink: true,
+      })
+      linkPeerIds.add(id)
+      capPeerDeviceCount(id)
+    }
+  } catch { /* 拉取失败等下次 */ }
+}
+
+/** 建立到对方服务的出站 WS：对方据此把本机登记为在线设备，收敛才认这个对端。 */
+function openLinkSocket() {
+  if (!linkState.url || !linkState.session) return
+  try { if (linkState.ws) linkState.ws.close() } catch { /* noop */ }
+  const wsUrl = linkState.url.replace(/^http/, 'ws') + '/ws' +
+    `?session=${encodeURIComponent(linkState.session)}&clientId=${encodeURIComponent(linkState.deviceId)}`
+  const ws = new WebSocket(wsUrl)
+  linkState.ws = ws
+  ws.on('open', () => {
+    linkState.connected = true
+    linkState.lastError = ''
+    log('info', 'link', '已连接对方电脑：' + (linkState.remoteName || linkState.url))
+    void linkPublish()
+    void linkPullPeers()
+    broadcast({ type: 'peer-link', status: linkStatus() })
+  })
+  ws.on('message', (buf) => {
+    let msg; try { msg = JSON.parse(String(buf)) } catch { return }
+    // 对方有变动作出提示：把对方快照拉回本机，界面「拉取」即可收敛。
+    if (msg && (msg.type === 'tree' || msg.type === 'file' || msg.type === 'converge')) {
+      clearTimeout(linkState._debounce)
+      linkState._debounce = setTimeout(() => { void linkPullPeers() }, 600)
+    }
+  })
+  ws.on('close', () => {
+    if (linkState.ws !== ws) return
+    linkState.connected = false
+    broadcast({ type: 'peer-link', status: linkStatus() })
+    scheduleLinkRetry()
+  })
+  ws.on('error', (e) => {
+    linkState.lastError = e && e.message ? e.message : '连接中断'
+  })
+}
+
+function scheduleLinkRetry() {
+  clearTimeout(linkState.retry)
+  if (!linkState.url) return
+  linkState.retry = setTimeout(() => { void relink() }, 3000)
+}
+
+/** 重连：对方可能重启过（session 失效），用持久令牌重新配对。 */
+async function relink() {
+  if (!linkState.url) return
+  try {
+    const data = await linkPair(linkState.url, linkState.token || LINK_TOKEN, linkState.name)
+    linkState.session = data.session
+    linkState.deviceId = data.device?.id || linkState.deviceId
+    if (data.linkToken) {
+      linkState.token = data.linkToken
+      linkState.remoteLinkId = data.linkToken
+      saveLink({ token: data.linkToken, remoteLinkId: data.linkToken })
+    }
+    saveLink({ session: linkState.session, deviceId: linkState.deviceId })
+    openLinkSocket()
+  } catch (e) {
+    linkState.lastError = e && e.message ? e.message : String(e)
+    scheduleLinkRetry()
+  }
+}
+
+async function startLink(url, code, name) {
+  const u = new URL(url)
+  if (!/^https?:$/.test(u.protocol)) throw new Error('地址需以 http:// 开头')
+  const data = await linkPair(u.origin, code, name)
+  Object.assign(linkState, {
+    url: u.origin, name, session: data.session, deviceId: data.device?.id || '',
+    token: data.linkToken || code, remoteName: data.device?.name || '', lastError: '',
+    remoteLinkId: data.linkToken || '',
+  })
+  saveLink({
+    url: u.origin, name, session: data.session, deviceId: linkState.deviceId,
+    token: linkState.token, remoteName: linkState.remoteName, remoteLinkId: linkState.remoteLinkId,
+  })
+  openLinkSocket()
+  return linkStatus()
+}
+
+function stopLink() {
+  clearTimeout(linkState.retry)
+  clearTimeout(linkState._debounce)
+  try { if (linkState.ws) linkState.ws.close() } catch { /* noop */ }
+  linkState.ws = null
+  linkState.connected = false
+  linkState.url = ''
+  linkState.session = ''
+  for (const [id, p] of peerCloud) if (p.fromLink) { peerCloud.delete(id); linkPeerIds.delete(id) }
+  clearLinkConfig()
+  broadcast({ type: 'peer-link', status: linkStatus() })
+}
+
+// 开机自动重连（配置持久化在 .lumen-config.json）。
+{
+  const saved = readConfig()[LINK_CONFIG_KEY]
+  if (saved && saved.url && saved.token) {
+    Object.assign(linkState, {
+      url: saved.url, name: saved.name || os.hostname(), token: saved.token,
+      session: saved.session || '', deviceId: saved.deviceId || '', remoteName: saved.remoteName || '',
+      remoteLinkId: saved.remoteLinkId || '',
+    })
+    setTimeout(() => { void relink() }, 1200)
+  }
+}
 
 /* ------------------------------------------------------------------ boot */
 

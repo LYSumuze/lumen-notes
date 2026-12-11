@@ -29,7 +29,7 @@ import { readTreeCache, writeTreeCache, clearTreeCache } from './lib/treeCache'
 import { mlog, logLines } from './lib/mlog'
 import { fnv1a } from './lib/hash'
 import { fsAccess, downloadFile } from './lib/fsAccess'
-import { isDesktopApp, isNativeApp, chooseVault, acceptVault, bridge, isWebBrowser, deviceLabel, isFirstRun, showWelcomeOnLaunch, listVaults, selectVault, createVault, onAskClose, resolveClose, osPlatform, hasSystemTray } from './native/platform'
+import { isDesktopApp, isNativeApp, chooseVault, acceptVault, bridge, isWebBrowser, deviceLabel, isFirstRun, showWelcomeOnLaunch, listVaults, selectVault, createVault, onAskClose, onAskQuit, onAskCloseWindow, resolveClose, resolveCloseWindow, osPlatform, hasSystemTray } from './native/platform'
 import { isAndroidNative, androidVaultConfigured, parsePairLink, LumenScan, readAndroidClipboard, setAndroidStatusBarStyle } from './native/androidBridge'
 import { MobileShell } from './mobile/MobileShell'
 import type { MobileSheet, MobileTab } from './mobile/MobileShell'
@@ -43,7 +43,7 @@ import {
 import { SOURCE_LOCAL, VERSION_LIMIT } from './lib/vcs'
 import { localVault } from './lib/localVault'
 import * as ed from './lib/editing'
-import type { AssetConflict, AssetInfo, CommandDef, Device, DocMeta, EditorHandle, SearchHit, SidebarTab, SyncInfo, ThemeName, TreeNode, VaultSort, ViewMode } from './types'
+import type { AssetConflict, AssetInfo, CommandDef, Device, DocMeta, EditorHandle, PeerLinkStatus, SearchHit, SidebarTab, SyncInfo, ThemeName, TreeNode, VaultSort, ViewMode } from './types'
 
 const LS_SETTINGS = 'lumen.settings'
 const LS_PATH = 'lumen.lastPath'
@@ -311,6 +311,22 @@ export default function App() {
   else setCloseAsk(true)
   })()
   }), [])
+  // ⌘Q：主进程已阻止默认退出并询问我们。这里只做未保存检查——
+  // 通过则真正退出；取消则什么都不做，应用保持运行（不受「关闭时」设置影响）。
+  useEffect(() => onAskQuit(() => {
+    void (async () => {
+      if (!(await latest.current.guardUnsaved())) { void resolveClose('cancel'); return }
+      void resolveClose('quit')
+    })()
+  }), [])
+  // ⌘W：主进程已拦下关闭。这里只做未保存检查——通过则真正关闭窗口；
+  // 取消则什么都不做，应用保持运行（不托盘、不退出）。
+  useEffect(() => onAskCloseWindow(() => {
+    void (async () => {
+      if (!(await latest.current.guardUnsaved())) return
+      void resolveCloseWindow()
+    })()
+  }), [])
   const [activeLine, setActiveLine] = useState(0)
   const [cursor, setCursor] = useState({ line: 1, col: 1 })
 
@@ -318,6 +334,7 @@ export default function App() {
   const [wsConnected, setWsConnected] = useState(false)
   const [info, setInfo] = useState<SyncInfo | null>(null)
   const [devices, setDevices] = useState<Device[]>([])
+  const [peerLink, setPeerLink] = useState<PeerLinkStatus | null>(null)
   /** Live LAN peers, broadcast by the server on socket connect/disconnect. */
   const [presence, setPresence] = useState<PresenceInfo>({ peers: [], count: 0 })
   const [vaultName, setVaultName] = useState('仓库')
@@ -1019,6 +1036,10 @@ export default function App() {
     } catch (e: any) {
       if (e.status === 401) { if (!MOBILE) showToast('此设备尚未配对，请扫描电脑端二维码') }
     }
+    // 电脑↔电脑链路状态来自本机服务，仅桌面端需要。
+    if (DESKTOP) {
+      try { setPeerLink(await api.peerLinkStatus()) } catch { /* older service */ }
+    }
   }, [showToast])
 
   const restoreLastDoc = useCallback(async () => {
@@ -1236,6 +1257,7 @@ export default function App() {
       },
       onTree: () => latest.current.refreshTree(),
       onDevices: (list: Device[]) => setDevices(list),
+      onPeerLink: (s) => { setPeerLink(s); void latest.current.refreshTree() },
       onVcs: () => void latest.current.refreshSyncStatus(),
       /** 对端完成收敛：本设备把自己的本地仓库工作副本与收敛结果对齐。 */
       onConverge: (msg) => {
@@ -1428,6 +1450,33 @@ export default function App() {
       showToast('已连接：' + base)
     } catch (e: any) { showToast(e?.message || '连接失败') }
   }, [updateSettings, showToast])
+
+  const connectPeer = useCallback(async (url: string, code: string) => {
+    try {
+      const s = await api.peerLinkConnect(url, code, deviceLabel())
+      setPeerLink(s)
+      showToast(s.connected ? '已连接另一台电脑' : '已保存连接，正在连接对方电脑…')
+      await latest.current.boot()
+    } catch (e: any) { showToast('连接失败：' + (e.message || '请检查地址和配对码')) }
+  }, [showToast])
+
+  const disconnectPeer = useCallback(async () => {
+    try {
+      await api.peerLinkDisconnect()
+      setPeerLink(null)
+      showToast('已断开与另一台电脑的连接')
+      await latest.current.refreshInfo()
+    } catch (e: any) { showToast('断开失败：' + e.message) }
+  }, [showToast])
+
+  const syncPeer = useCallback(async () => {
+    try {
+      await api.peerLinkSync()
+      showToast('已与另一台电脑交换笔记')
+      await latest.current.refreshTree()
+      void latest.current.refreshSyncStatus()
+    } catch (e: any) { showToast('同步失败：' + e.message) }
+  }, [showToast])
 
   const unpair = useCallback(async (id: string) => {
     try { await api.unpair(id); setDevices((d) => d.filter((x) => x.id !== id)); showToast('已解除绑定') }
@@ -2435,6 +2484,8 @@ export default function App() {
         settings={settings} onSettings={updateSettings}
         onReconnect={reconnect} onPair={pairWithCode} onPairLink={(raw) => void connectFromLink(raw)}
         onRefresh={() => { boot(); refreshInfo() }} onUnpair={unpair}
+        peerLink={peerLink} onPeerConnect={(u, c) => void connectPeer(u, c)}
+        onPeerDisconnect={() => void disconnectPeer()} onPeerSync={() => void syncPeer()}
         commands={commands} scopeLabel={scopeLabel}
         stats={localStats}
         onOpenHistory={() => { setSettingsOpen(false); setHistoryOpen(true) }}

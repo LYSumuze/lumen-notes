@@ -21,6 +21,7 @@
     "electron": "node electron/launch.cjs",
     "electron:build": "npm run build && node electron/launch.cjs",
     "dist:win": "npm run build && electron-builder --win --x64",
+    "dist:mac": "npm run build && electron-builder --mac --arm64 --config electron-builder.mac.yml",
     "dist:linux": "bash build-linux-all.sh",
     "dist:linux:rpm-setup": "LUMEN_SETUP_RPM=1 bash build-linux-all.sh",
     "dist": "npm run build && electron-builder --win --x64",

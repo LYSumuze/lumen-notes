@@ -4,7 +4,7 @@
  * dropped into Electron / Capacitor, where the origin simply points at a
  * remote Lumen sync service instead of the local one.
  */
-import type { AssetConflict, AssetInfo, BrowseResult, Device, DocMeta, SetStorageResult, StorageInfo, SyncInfo, TreeNode } from '../types'
+import type { AssetConflict, AssetInfo, BrowseResult, Device, DocMeta, PeerLinkStatus, SetStorageResult, StorageInfo, SyncInfo, TreeNode } from '../types'
 import type { ConvergeConflict, ConvergeReport, ResolveItem, VersionState } from './vcs'
 
 /** One published binary attachment (bytes travel over /api/asset, not JSON). */
@@ -165,6 +165,18 @@ export const api = {
     } catch { return false }
   },
   info: () => request<SyncInfo>('api/info'),
+  /* 电脑↔电脑链路：本机服务代替 renderer 连到另一台电脑。 */
+  peerLinkStatus: () => request<PeerLinkStatus>('api/peer-link/status'),
+  peerLinkConnect: (url: string, code: string, name?: string) =>
+    request<PeerLinkStatus>('api/peer-link/connect', {
+      method: 'POST', body: JSON.stringify({ url, code, name }),
+    }),
+  peerLinkDisconnect: () => request<{ ok: boolean }>('api/peer-link/disconnect', {
+    method: 'POST', body: '{}',
+  }),
+  peerLinkSync: () => request<PeerLinkStatus>('api/peer-link/sync', {
+    method: 'POST', body: '{}',
+  }),
   /** Fire-and-forget renderer log; callers must swallow failures. */
   log: (level: 'info' | 'warn' | 'error', tag: string, message: string, extra?: string) =>
     request<{ ok: boolean }>('api/logs', {
@@ -346,6 +358,8 @@ export interface SyncHandlers {
   onUnpaired?: () => void
   // 服务端文件监视降级（如 inotify 满）：外部改动不再自动同步。
   onWatcherDegraded?: (message: string) => void
+  /** 电脑↔电脑链路状态变化（本机服务广播）。 */
+  onPeerLink?: (status: PeerLinkStatus) => void
 }
 
 export function connectSync(handlers: SyncHandlers) {
@@ -382,6 +396,7 @@ export function connectSync(handlers: SyncHandlers) {
         case 'vault': handlers.onVault?.(msg); break
         case 'cursor': case 'focus': handlers.onCursor?.(msg); break
         case 'watcher-degraded': handlers.onWatcherDegraded?.(String(msg.message || '')); break
+        case 'peer-link': handlers.onPeerLink?.(msg.status); break
         case 'unpaired':
           if (!unpairedNotified) { unpairedNotified = true; handlers.onUnpaired?.() }
           break

@@ -2,6 +2,7 @@ import type { EditorHandle, CommandDef, ViewMode } from '../types'
 import { redo as cmRedo, undo as cmUndo } from '@codemirror/commands'
 import * as ed from './editing'
 import { setSuppressEditorFocus } from './editing'
+import { isMacOS } from '../native/platform'
 
 /**
  * A toolbar button on a touch device should not change the editor's focus:
@@ -22,7 +23,7 @@ export function runWithoutRefocus(run: () => void) {
   }
 }
 
-export const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
+export const isMac = isMacOS()
 
 export function keyMatches(e: KeyboardEvent, key: string): boolean {
   const k = key.toLowerCase()

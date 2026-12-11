@@ -63,6 +63,8 @@ let pageReady = false
 let closePending = false
 let closeTimedOut = false
 let closeTimer = null
+let quitTimer = null
+let closeWindowTimer = null
 let serverProc = null
 let vaultPath = DEFAULT_VAULT
 let quitting = false
@@ -344,6 +346,34 @@ function findMdArg(argv) {
 }
 
 /* ---------------------------------- native menu ---------------------------------- */
+/** All shortcuts are owned by the renderer (src/lib/commands.ts) — the global
+ *  keydown handler preventDefault()s them. Registering the same key as a native
+ *  accelerator would double-fire (e.g. one ⌘S would save twice). So macOS menu
+ *  items show the shortcut as a plain-text hint only; no `accelerator` field. */
+const MENU_HINT = { pad: '                    ' } // wide gutter; macOS right-aligns nothing here
+function hint(label, keys) {
+  return keys ? `${label}${MENU_HINT.pad}${keys}` : label
+}
+function showAbout() {
+  return dialog.showMessageBox(win, {
+    type: 'info', title: '关于 Lumen Notes',
+    message: `Lumen Notes · 桌面版 v${app.getVersion?.() || '0.1.0'}`,
+    detail: `笔记文件夹：${vaultPath}\n历史版本：<文件夹>/.lumen-history/（固定保留最近 15 条）\n\n同步地址：${ORIGIN}（手机在同一 WiFi 下扫码连接）`,
+  })
+}
+// ⌘W：隐藏窗口，保留窗口实例（编辑状态、滚动位置、未保存内容都在），
+// 应用继续留在程序坞与菜单栏，点 Dock / 托盘图标立刻恢复。
+// 先让渲染层跑未保存检查，通过后由 window-close-window 回报再隐藏。
+function requestCloseWindow() {
+  if (!win || win.isDestroyed()) return
+  if (!pageReady || win.webContents.isCrashed()) { win.hide(); return }
+  win.webContents.send('ask-close-window')
+  clearTimeout(closeWindowTimer)
+  closeWindowTimer = setTimeout(() => {
+    // 渲染层无响应：直接隐藏，避免卡死。
+    if (win && !win.isDestroyed()) win.hide()
+  }, 15000)
+}
 function buildMenu() {
   // Windows/Linux 上应用内已有自绘文字菜单栏（src/components/MenuBar.tsx），
   // 再挂一条系统菜单会叠成两排导航。macOS 的系统菜单在屏幕顶部、不占窗口，保留。
@@ -353,32 +383,53 @@ function buildMenu() {
     return
   }
   const template = [
+    // Standard macOS app menu: About / Services / Hide / Quit.
+    {
+      label: 'Lumen Notes',
+      submenu: [
+        { label: '关于 Lumen Notes', click: () => { void showAbout() } },
+        { type: 'separator' },
+        { role: 'services', label: '服务' },
+        { type: 'separator' },
+        { role: 'hide', label: '隐藏 Lumen Notes' },
+        { role: 'hideOthers', label: '隐藏其他' },
+        { role: 'unhide', label: '显示全部' },
+        { type: 'separator' },
+        // 显式 accelerator + click：Cmd+Q 调 app.quit() 走 before-quit 的
+        // 未保存检查链路（实测验证可用）。不用 role:'quit'——macOS 上多个
+        // role:quit 抢 accelerator，系统级行为不可控，曾导致 Cmd+Q 没反应。
+        { label: '退出 Lumen Notes', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() },
+      ],
+    },
     {
       label: '文件',
       submenu: [
-        { label: '更改仓库…', click: () => { void chooseVault(win).catch((e) => dialog.showErrorBox('切换失败', e.message)) } },
+        // ⌘W 固定「只关窗口」：先 guardUnsaved 检查未保存，再真正关闭窗口；
+        // 不隐藏到托盘、不退出应用（点托盘图标可重新打开）。
+        // 前端 keydown 不处理 ⌘W，不会双触发。
+        { label: hint('关闭窗口', '⌘W'), accelerator: 'CmdOrCtrl+W', click: () => requestCloseWindow() },
+        { type: 'separator' },
+        { label: hint('更改仓库…', '⌘⌥⇧O'), click: () => { void chooseVault(win).catch((e) => dialog.showErrorBox('切换失败', e.message)) } },
         { label: '在文件管理器中打开', click: () => { void shell.openPath(vaultPath) } },
         { type: 'separator' },
-        { label: '新建笔记', click: () => sendCommand('file.new') },
-        { label: '新建文件夹', click: () => sendCommand('file.new-folder') },
+        { label: hint('新建笔记', '⌘N'), click: () => sendCommand('file.new') },
+        { label: hint('新建文件夹', '⌘⇧N'), click: () => sendCommand('file.new-folder') },
         { type: 'separator' },
-        { label: '保存', click: () => sendCommand('file.save') },
-        { label: '另存为…', click: () => sendCommand('file.save-as') },
+        { label: hint('保存', '⌘S'), click: () => sendCommand('file.save') },
+        { label: hint('另存为…', '⌘⇧S'), click: () => sendCommand('file.save-as') },
         { label: '导出 .md', click: () => sendCommand('file.download') },
         { type: 'separator' },
         { label: '重命名', click: () => sendCommand('file.rename-current') },
         { label: '删除', click: () => sendCommand('file.delete-current') },
         { type: 'separator' },
-        { label: '历史版本', click: () => sendCommand('app.history') },
+        { label: hint('历史版本', '⌘⌥H'), click: () => sendCommand('app.history') },
         { type: 'separator' },
-        { label: '同步当前笔记', click: () => sendCommand('app.sync-cloud') },
+        { label: hint('同步当前笔记', '⌘⌥S'), click: () => sendCommand('app.sync-cloud') },
         { label: '全仓同步', click: () => sendCommand('app.sync-vault') },
-        { label: '拉取', click: () => sendCommand('app.fetch') },
-        { label: '搜索', click: () => sendCommand('nav.search') },
-        { label: '命令面板', click: () => sendCommand('nav.palette') },
-        { label: '设置', click: () => sendCommand('app.settings') },
-        { type: 'separator' },
-        { role: 'quit', label: '退出' },
+        { label: hint('拉取', '⌘⌥P'), click: () => sendCommand('app.fetch') },
+        { label: hint('搜索', '⌘⇧F'), click: () => sendCommand('nav.search') },
+        { label: hint('命令面板', '⌘P'), click: () => sendCommand('nav.palette') },
+        { label: hint('设置', '⌘,'), click: () => sendCommand('app.settings') },
       ],
     },
     {
@@ -387,8 +438,8 @@ function buildMenu() {
         // CodeMirror owns the undo history; Electron's `role:'undo'` would act
         // on the WebContents' native contentEditable stack instead. Route the
         // menu through the same in-page command as the palette and toolbars.
-        { label: '撤销', click: () => sendCommand('edit.undo') },
-        { label: '重做', click: () => sendCommand('edit.redo') },
+        { label: hint('撤销', '⌘Z'), click: () => sendCommand('edit.undo') },
+        { label: hint('重做', '⌘⇧Z'), click: () => sendCommand('edit.redo') },
         { type: 'separator' },
         { role: 'cut', label: '剪切' }, { role: 'copy', label: '复制' }, { role: 'paste', label: '粘贴' },
         { role: 'selectAll', label: '全选' },
@@ -397,6 +448,9 @@ function buildMenu() {
     {
       label: '视图',
       submenu: [
+        { label: hint('编辑 / 阅读', '⌘E'), click: () => sendCommand('view.toggle-edit-read') },
+        { label: hint('分屏', '⌘⇧E'), click: () => sendCommand('view.split') },
+        { type: 'separator' },
         { role: 'reload', label: '重新加载' }, { role: 'toggleDevTools', label: '开发者工具' },
         { type: 'separator' },
         { role: 'resetZoom', label: '实际大小' }, { role: 'zoomIn', label: '放大' }, { role: 'zoomOut', label: '缩小' },
@@ -406,14 +460,8 @@ function buildMenu() {
     {
       label: '帮助',
       submenu: [
-        {
-          label: '关于',
-          click: () => dialog.showMessageBox(win, {
-            type: 'info', title: '关于 Lumen Notes',
-            message: `Lumen Notes · 桌面版 v${app.getVersion?.() || '0.1.0'}`,
-            detail: `笔记文件夹：${vaultPath}\n历史版本：<文件夹>/.lumen-history/（固定保留最近 15 条）\n\n同步地址：${ORIGIN}（手机在同一 WiFi 下扫码连接）`,
-          }),
-        },
+        { label: '快捷键', click: () => sendCommand('help.shortcuts') },
+        { label: '关于 Lumen Notes', click: () => { void showAbout() } },
       ],
     },
   ]
@@ -464,16 +512,27 @@ function createTray() {
   try {
     const trayIcon = fs.existsSync(TRAY_ICON) ? TRAY_ICON : ICON_PNG
     if (!fs.existsSync(trayIcon)) return
-    tray = new Tray(nativeImage.createFromPath(trayIcon))
+    const trayImage = nativeImage.createFromPath(trayIcon)
+    // macOS 菜单栏图标应为 template image：深浅色菜单栏下自动反色适配。
+    if (process.platform === 'darwin') trayImage.setTemplateImage(true)
+    tray = new Tray(trayImage)
     tray.setToolTip('Lumen Notes')
-    tray.setContextMenu(Menu.buildFromTemplate([
+    const contextMenu = Menu.buildFromTemplate([
       { label: '显示 Lumen Notes', click: () => showWindow() },
       { label: '新建笔记', click: () => sendCommand('file.new') },
       { label: '同步当前笔记', click: () => sendCommand('app.sync-cloud') },
       { label: '全仓同步', click: () => sendCommand('app.sync-vault') },
       { type: 'separator' },
       { label: '退出', click: () => { forceQuit = true; app.quit() } },
-    ]))
+    ])
+    if (process.platform === 'darwin') {
+      // macOS 上一旦 setContextMenu，左键单击会被系统拿去弹菜单，'click'
+      // 事件不再触发 →「最小化到托盘后点图标没反应」。
+      // 改为：左键单击切换窗口（见下方 click），右键手动弹出菜单。
+      tray.on('right-click', () => { if (tray && !tray.isDestroyed()) tray.popUpContextMenu(contextMenu) })
+    } else {
+      tray.setContextMenu(contextMenu)
+    }
     tray.on('click', () => {
       // 窗口已销毁（崩溃/关闭竞态）时不能碰 isVisible()，交给 showWindow 重建。
       if (win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()) win.hide()
@@ -483,7 +542,7 @@ function createTray() {
     console.warn('[tray] unavailable:', e && e.message)
     tray = null
     trayUsable = false
-    }
+  }
 }
 
 /* ---------------------------------- window ---------------------------------- */
@@ -606,10 +665,41 @@ if (!app.requestSingleInstanceLock()) {
       dialog.showErrorBox('Lumen Notes 启动失败', String(e && e.message ? e.message : e))
       app.quit()
     }
-    app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) void createWindow() })
+    app.on('activate', () => {
+      // macOS：点 Dock 图标时若窗口只是 hide 到托盘（尚未销毁），
+      // getAllWindows().length 仍为 1，旧逻辑不会做任何事 → 窗口点不回来。
+      if (BrowserWindow.getAllWindows().length === 0) void createWindow()
+      else showWindow()
+    })
   })
 
-  app.on('before-quit', () => { quitting = true; forceQuit = true })
+  // ⌘Q / Dock 退出 / 系统关机 → app.quit() → before-quit。先用 preventDefault
+  // 拦住，让渲染层跑未保存检查；确认后才真正退出，取消则保持应用运行。
+  // ⌘Q 的菜单项用显式 accelerator + click 调 app.quit() 复用这条链路，
+  // 不再用 role:'quit'（macOS 上由系统处理、行为不可控）。
+  app.on('before-quit', (e) => {
+    if (quitting) return
+    if (forceQuit) { quitting = true; return }
+    if (!win || win.isDestroyed() || !pageReady || win.webContents.isCrashed()) {
+      quitting = true
+      forceQuit = true
+      return
+    }
+    e.preventDefault()
+    // 窗口可能已被 ⌘W 隐藏：先显示出来，否则渲染层的保存询问框看不见，
+    // 用户只会看到「没反应」，15 秒后还会被兜底强制退出。
+    if (!win.isVisible()) showWindow()
+    // ask-quit 只做未保存检查，不受「关闭时」的 tray 设置影响。
+    win.webContents.send('ask-quit')
+    clearTimeout(quitTimer)
+    quitTimer = setTimeout(() => {
+      // 渲染层无响应（崩溃/卡死）：不再无限期阻止退出，放行并在下次强制退出。
+      console.warn('[desktop] ⌘Q 退出询问 15 秒未响应：放行退出')
+      quitting = true
+      forceQuit = true
+      app.quit()
+    }, 15000)
+  })
   app.on('window-all-closed', () => { if (!trayUsable || !tray) app.quit() })
   app.on('quit', () => { if (serverProc && !serverProc.killed) serverProc.kill() })
 
@@ -656,10 +746,16 @@ if (!app.requestSingleInstanceLock()) {
     shell.showItemInFolder(target)
     return true
   })
+  /** ⌘W「关窗口」：渲染层未保存检查通过后回报，隐藏窗口（不销毁、不托盘、不退出）。 */
+  ipcMain.handle('window-close-window', () => {
+    clearTimeout(closeWindowTimer)
+    if (win && !win.isDestroyed()) win.hide()
+  })
   /** 渲染层决定的关闭意图：tray=最小化到托盘，quit=退出应用程序。 */
   ipcMain.handle('window-close-action', (_event, action) => {
     closePending = false
     clearTimeout(closeTimer)
+    clearTimeout(quitTimer)  // ⌘Q 询问已答复，取消放行定时器
     if (action === 'cancel') return
     if (action === 'quit') { forceQuit = true; app.quit(); return }
     // 托盘不可用时绝不 hide：藏起来后没有任何图标能点回来。

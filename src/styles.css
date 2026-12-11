@@ -524,6 +524,12 @@ kbd {
   align-items: center; justify-content: center; gap: 8px; color: #999; font-size: 11px; text-align: center;
 }
 .qr-caption { color: #555; font-size: 11px; }
+.pair-code-box {
+  margin-top: 8px; padding: 8px 10px; border: 1px dashed var(--border, #ccc); border-radius: 6px;
+  font-family: var(--font-mono); font-size: 22px; font-weight: 500; letter-spacing: 4px;
+  color: var(--text, #333); cursor: pointer; user-select: all; text-align: center;
+}
+.pair-code-box:hover { background: var(--bg-tertiary); }
 .sync-desc { flex: 1; min-width: 0; }
 .address-list { margin-top: 12px; display: flex; flex-direction: column; gap: 5px; }
 .address {

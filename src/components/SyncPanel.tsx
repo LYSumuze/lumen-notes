@@ -4,7 +4,7 @@ import { Icon } from './Icons'
 import { formatShortcut } from '../lib/commands'
 import { revealPath, chooseVault, hasSystemTray } from '../native/platform'
 import { isAndroidNative, LumenScan, readAndroidClipboard } from '../native/androidBridge'
-import type { CommandDef, Device, SyncInfo, SyncScope, ThemeName, TreeSort, VaultSort } from '../types'
+import type { CommandDef, Device, PeerLinkStatus, SyncInfo, SyncScope, ThemeName, TreeSort, VaultSort } from '../types'
 import { CONFIGURABLE_ACTIONS, DEFAULT_TOOLBAR, MORE_ID, normalizeToolbar } from '../lib/toolbar'
 
 // Injected by vite.config.ts from package.json (single source of truth).
@@ -45,6 +45,11 @@ interface Props {
   onSettings: (patch: Partial<SettingsValues>) => void
   onReconnect: (base: string) => void
   onPair: (code: string) => void
+  /** Desktop only: link this machine's service to another computer's service. */
+  peerLink: PeerLinkStatus | null
+  onPeerConnect: (url: string, code: string) => void
+  onPeerDisconnect: () => void
+  onPeerSync: () => void
   /** Phone: apply a desktop QR / copied pairing link (http://host/?pair=...). */
   onPairLink?: (raw: string) => void
   onRefresh: () => void
@@ -94,12 +99,15 @@ export function SyncPanel(props: Props) {
     open, onClose, tab, onTab, online, wsConnected, info, devices, settings,
     onSettings, onReconnect, onPair, onRefresh, onUnpair, commands,
     stats, onOpenHistory, onSyncCurrent, onSyncVault, onFetch,
+    peerLink, onPeerConnect, onPeerDisconnect, onPeerSync,
   } = props
   const [qr, setQr] = useState('')
   const [baseInput, setBaseInput] = useState(settings.syncTarget)
   const [pairCode, setPairCode] = useState('')
   const [copied, setCopied] = useState('')
   const [linkInput, setLinkInput] = useState('')
+  const [peerUrl, setPeerUrl] = useState('')
+  const [peerCode, setPeerCode] = useState('')
   const mobile = isAndroidNative()
   /**
    * Which vault to print. `info.vault` is the *computer's* folder path and is
@@ -301,9 +309,9 @@ export function SyncPanel(props: Props) {
                 </div>
               </div>
 
-              <div className="section-title first">连接电脑</div>
-              {mobile && (
+              {mobile ? (
                 <>
+                  <div className="section-title first">连接电脑</div>
                   <div className="base-row">
                     <input className="text-input" value={linkInput} onChange={(e) => setLinkInput(e.target.value)} placeholder="粘贴电脑端配对链接" />
                     <button className="btn" disabled={!linkInput.trim()} onClick={() => { applyLink(linkInput.trim()); setLinkInput('') }}>连接</button>
@@ -312,16 +320,50 @@ export function SyncPanel(props: Props) {
                     <button className="btn btn-primary" onClick={() => void scanQr()}><Icon name="qr" size={15} /> 扫码连接</button>
                     <button className="btn" onClick={() => void pasteLink()}><Icon name="link" size={15} /> 读取剪贴板</button>
                   </div>
+                  <div className="base-row">
+                    <input className="text-input" value={baseInput} onChange={(e) => setBaseInput(e.target.value)} placeholder="IP:端口，如 192.168.1.10:18740" />
+                    <button className="btn btn-primary" onClick={() => onReconnect(baseInput.trim())}>连接</button>
+                  </div>
+                  <div className="base-row">
+                    <input className="text-input" value={pairCode} onChange={(e) => setPairCode(e.target.value)} placeholder="配对码" />
+                    <button className="btn" disabled={!pairCode.trim()} onClick={() => { onPair(pairCode.trim()); setPairCode('') }}>配对</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="section-title first">连接另一台电脑</div>
+                  <div className="sync-desc" style={{ marginBottom: 10 }}>
+                    填对方地址和 6 位码连接，点「同步 / 拉取」互传各自的仓库。
+                  </div>
+                  {peerLink?.linked ? (
+                    <div className="local-card" style={{ marginBottom: 10 }}>
+                      <div className="local-card-head">
+                        <Icon name={peerLink.connected ? 'wifi' : 'wifiOff'} size={17} />
+                        <div>
+                          <strong>{peerLink.connected ? '已连接另一台电脑' : '正在连接另一台电脑…'}</strong>
+                          <span>{peerLink.remoteName || peerLink.url}{peerLink.error ? ' · ' + peerLink.error : ''}</span>
+                        </div>
+                      </div>
+                      <div className="local-card-actions">
+                        <button className="btn btn-primary" onClick={onPeerSync}><Icon name="sync" size={15} /> 立即同步</button>
+                        <button className="btn" onClick={onPeerDisconnect}>断开连接</button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="base-row">
+                        <input className="text-input" value={peerUrl} onChange={(e) => setPeerUrl(e.target.value)} placeholder="对方地址，如 http://192.168.1.10:18740" />
+                      </div>
+                      <div className="base-row">
+                        <input className="text-input" value={peerCode} onChange={(e) => setPeerCode(e.target.value)} placeholder="对方 6 位配对码" />
+                        <button className="btn btn-primary" disabled={!peerUrl.trim() || !peerCode.trim()} onClick={() => {
+                          onPeerConnect(peerUrl.trim(), peerCode.trim()); setPeerCode('')
+                        }}>连接</button>
+                      </div>
+                    </>
+                  )}
                 </>
               )}
-              <div className="base-row">
-                <input className="text-input" value={baseInput} onChange={(e) => setBaseInput(e.target.value)} placeholder="IP:端口，如 192.168.1.10:18740" />
-                <button className="btn btn-primary" onClick={() => onReconnect(baseInput.trim())}>连接</button>
-              </div>
-              <div className="base-row">
-                <input className="text-input" value={pairCode} onChange={(e) => setPairCode(e.target.value)} placeholder="配对码" />
-                <button className="btn" disabled={!pairCode.trim()} onClick={() => { onPair(pairCode.trim()); setPairCode('') }}>配对</button>
-              </div>
 
               {!mobile && (
                 <div className="sync-grid">
@@ -332,6 +374,13 @@ export function SyncPanel(props: Props) {
                     <div className="qr-caption">手机扫码加入同一个仓库</div>
                   </div>
                   <div className="sync-desc">
+                    <h3>本机配对码</h3>
+                    <div className="pair-code-box" onClick={() => copy(info?.pairToken || '')} title="点击复制">
+                      {info?.pairToken || '—'}
+                    </div>
+                    <div className="setting-hint" style={{ marginBottom: 12 }}>
+                      另一台电脑填这个码；手机也可扫码或手输
+                    </div>
                     <h3>局域网地址</h3>
                     <div className="address-list">
                       {(info?.urls || []).map((u) => (

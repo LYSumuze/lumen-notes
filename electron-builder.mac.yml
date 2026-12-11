@@ -1,0 +1,36 @@
+# Lumen Notes · electron-builder 配置（macOS arm64）
+# 独立配置，不影响 Windows（electron-builder.yml）与 Linux（electron-builder.linux*.yml）。
+# 打包命令：npm run dist:mac
+# 产物目录：release-mac/
+
+appId: com.lumennotes.desktop
+productName: Lumen Notes
+copyright: Copyright © 2026
+
+directories:
+  output: release-mac
+  buildResources: electron
+
+# 与 Windows/Linux 配置保持一致：关闭 asar。
+# fork 出的同步服务、express.static(dist)、chokidar 都按真实文件系统路径工作；
+# 用户状态一律写入 app.getPath('userData')，不落在安装目录，避免签名包只读问题。
+asar: false
+
+# 显式列出要打进包的文件（dist/ 被 .gitignore 忽略，必须列回）。
+files:
+  - package.json
+  - dist/**/*
+  - electron/**/*
+  - server/**/*
+
+mac:
+  target: dmg
+  icon: electron/icon.png
+  # 本地自用不签名：跳过 Developer ID 签名，产物可直接安装。
+  # 首次打开若被 Gatekeeper 拦截，右键打开或 xattr -cr 即可。
+  identity: null
+  artifactName: LumenNotes-${version}-arm64.${ext}
+
+dmg:
+  # 不设置背景图，使用默认；如需自定义可放一张 background.png 到 electron/ 再引用。
+  icon: electron/icon.png
