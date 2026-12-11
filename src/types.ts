@@ -58,6 +58,8 @@ export interface Device {
   ua: string
   pairedAt: number
   lastSeen: number
+  /** true = 另一台电脑通过持久链路连进来（不是手机扫码配对）。 */
+  link?: boolean
 }
 
 /** 电脑↔电脑链路的连接状态（本机服务主动连到另一台电脑）。 */
@@ -74,6 +76,8 @@ export interface SyncInfo {
   port: number
   urls: string[]
   primaryUrl: string
+  /** 这台电脑的名字（主机名），手机端显示「已连接 <hostName>」。 */
+  hostName?: string
   pairToken: string
   pairRequired: boolean
   vault: string

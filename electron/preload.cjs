@@ -28,6 +28,10 @@ const SHOW_WELCOME = process.argv.includes('--lumen-show-welcome=1')
 const HAS_TRAY = process.argv.includes('--lumen-has-tray=1')
 // 真实 process.platform，UI 不再靠 navigator.userAgent 猜操作系统。
 const OS_PLATFORM = (process.argv.find((a) => a.startsWith('--lumen-platform=')) || '').split('=')[1] || ''
+// 这台电脑的名字（主机名）。配对 / 设备列表用它，以前所有电脑都叫「电脑」。
+const DEVICE_NAME = decodeURIComponent(
+  (process.argv.find((a) => a.startsWith('--lumen-device-name=')) || '').split('=')[1] || '',
+)
 
 contextBridge.exposeInMainWorld('lumenDesktop', {
   isDesktop: true,
@@ -35,6 +39,7 @@ contextBridge.exposeInMainWorld('lumenDesktop', {
   showWelcomeOnLaunch: SHOW_WELCOME,
   hasTray: HAS_TRAY,
   osPlatform: OS_PLATFORM,
+  deviceName: DEVICE_NAME,
   getVault: () => ipcRenderer.invoke('get-vault'),
   getOrigin: () => ipcRenderer.invoke('get-origin'),
   chooseVault: () => ipcRenderer.invoke('choose-vault'),

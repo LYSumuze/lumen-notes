@@ -6,6 +6,7 @@ import { revealPath, chooseVault, hasSystemTray } from '../native/platform'
 import { isAndroidNative, LumenScan, readAndroidClipboard } from '../native/androidBridge'
 import type { CommandDef, Device, PeerLinkStatus, SyncInfo, SyncScope, ThemeName, TreeSort, VaultSort } from '../types'
 import { CONFIGURABLE_ACTIONS, DEFAULT_TOOLBAR, MORE_ID, normalizeToolbar } from '../lib/toolbar'
+import { getPeerDeviceId } from '../lib/sync'
 
 // Injected by vite.config.ts from package.json (single source of truth).
 declare const __APP_VERSION__: string
@@ -109,6 +110,10 @@ export function SyncPanel(props: Props) {
   const [peerUrl, setPeerUrl] = useState('')
   const [peerCode, setPeerCode] = useState('')
   const mobile = isAndroidNative()
+  // 设备登记表里第一个常常就是本机（手机自己扫码后也被登记）。列出来只会
+  // 让人以为「绑定了另一个同名设备」。
+  const selfDevId = getPeerDeviceId()
+  const boundDevices = devices.filter((d) => d.id !== selfDevId)
   /**
    * Which vault to print. `info.vault` is the *computer's* folder path and is
    * null whenever the phone is not paired — that used to render as a bare dash
@@ -287,7 +292,9 @@ export function SyncPanel(props: Props) {
               <div className="status-banner">
                 <Icon name={online ? 'wifi' : 'wifiOff'} size={17} />
                 <div>
-                  <strong>{online ? (mobile ? '电脑端已连接' : '本机服务运行中') : (mobile ? '未连接电脑端' : '本机服务未启动')}</strong>
+                  <strong>{online
+                    ? (mobile ? (info?.hostName ? `已连接 ${info.hostName}` : '电脑端已连接') : '本机服务运行中')
+                    : (mobile ? '未连接电脑端' : '本机服务未启动')}</strong>
                   <span>{online ? (wsConnected ? '实时通道已连接' : '正在重连实时通道') : (mobile ? '请扫码或粘贴配对链接' : '请启动桌面端')}</span>
                 </div>
                 <button className="icon-btn" onClick={onRefresh} title="刷新状态"><Icon name="refresh" size={16} /></button>
@@ -333,7 +340,8 @@ export function SyncPanel(props: Props) {
                 <>
                   <div className="section-title first">连接另一台电脑</div>
                   <div className="sync-desc" style={{ marginBottom: 10 }}>
-                    填对方地址和 6 位码连接，点「同步 / 拉取」互传各自的仓库。
+                    填对方地址和 6 位码连接；「立即同步」会把两边仓库交换并收敛到本机，
+                    另一台电脑再点一次「拉取」即可收到。
                   </div>
                   {peerLink?.linked ? (
                     <div className="local-card" style={{ marginBottom: 10 }}>
@@ -352,7 +360,7 @@ export function SyncPanel(props: Props) {
                   ) : (
                     <>
                       <div className="base-row">
-                        <input className="text-input" value={peerUrl} onChange={(e) => setPeerUrl(e.target.value)} placeholder="对方地址，如 http://192.168.1.10:18740" />
+                        <input className="text-input" value={peerUrl} onChange={(e) => setPeerUrl(e.target.value)} placeholder="对方地址，如 192.168.1.10:18740" />
                       </div>
                       <div className="base-row">
                         <input className="text-input" value={peerCode} onChange={(e) => setPeerCode(e.target.value)} placeholder="对方 6 位配对码" />
@@ -395,16 +403,16 @@ export function SyncPanel(props: Props) {
                 </div>
               )}
 
-              <div className="section-title">已绑定设备 <span className="panel-count">{devices.length}</span></div>
+              <div className="section-title">已绑定设备 <span className="panel-count">{boundDevices.length}</span></div>
               <div className="device-list">
-                {devices.map((d) => (
+                {boundDevices.map((d) => (
                   <div className="device" key={d.id}>
                     <Icon name="device" size={18} />
                     <div><strong>{d.name}</strong><span>{d.ip} · {/iPhone|Android|Mobile/i.test(d.ua) ? '移动端' : '桌面端'}</span></div>
                     <button className="icon-btn" title="解除绑定" onClick={() => onUnpair(d.id)}><Icon name="trash" size={15} /></button>
                   </div>
                 ))}
-                {!devices.length && <div className="empty-hint">暂无设备</div>}
+                {!boundDevices.length && <div className="empty-hint">暂无其他设备</div>}
               </div>
             </div>
           )}

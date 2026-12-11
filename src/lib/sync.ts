@@ -22,6 +22,8 @@ export interface PeerCloud {
   deviceId: string
   deviceName: string
   at: number
+  /** 'link' = 另一台电脑经持久链路连到本机所连的电脑；手机/普通配对为 'device'。 */
+  via?: 'link' | 'device'
   docs: { path: string; hash: string; content: string; at: number; baseHash: string }[]
   tombstones?: { path: string; at: number; deviceId: string }[]
   /** Absent on older clients: never treat that as "deleted every attachment". */
@@ -33,6 +35,9 @@ export interface PeerCloud {
 const LS_BASE = 'lumen.base'
 const LS_SESSION = 'lumen.session'
 const LS_CLIENT = 'lumen.client'
+/** 本机在「被连的那台电脑」上的设备 id（配对时服务端分配）。手机用它把
+ *  自己从「已绑定设备」列表里剔掉——以前手机上第一个列出的就是自己。 */
+const LS_PEER_DEVICE = 'lumen.peerDevice'
 
 // Guard browser globals so this module can also be imported by Node-side
 // tooling / Electron main processes without a DOM shim.
@@ -72,11 +77,15 @@ export const hasConfiguredBase = () => Boolean(storage.get(LS_BASE))
 export function normalizeBase(v: string): string {
   const raw = String(v || '').trim()
   if (!raw) throw new Error('请输入服务器地址')
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`
+  const bare = !/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
+  const withScheme = bare ? `http://${raw}` : raw
   let u: URL
-  try { u = new URL(withScheme) } catch { throw new Error('地址格式不正确，例如 192.168.1.10:2333') }
+  try { u = new URL(withScheme) } catch { throw new Error('地址格式不正确，例如 192.168.1.10:18740') }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('只支持 http / https 地址')
   if (!u.hostname) throw new Error('地址缺少主机名')
+  // 手抄裸地址时不写端口也要能连上，Lumen 服务默认监听 18740；
+  // 显式写了 http:// 的完整地址则完全照用户的来（可能是 80 端口反代）。
+  if (bare && !u.port) u.port = '18740'
   return u.origin
 }
 export function setBase(v: string) {
@@ -88,6 +97,12 @@ export function setSession(v: string) {
   session = v
   if (v) storage.set(LS_SESSION, v)
   else storage.remove(LS_SESSION)
+}
+/** Device id assigned by the computer we paired with ('' when unknown). */
+export const getPeerDeviceId = () => storage.get(LS_PEER_DEVICE) || ''
+export function setPeerDeviceId(v: string) {
+  if (v) storage.set(LS_PEER_DEVICE, v)
+  else storage.remove(LS_PEER_DEVICE)
 }
 
 /** Desktop shell only: the window is served by the local service, so its sync

@@ -16,7 +16,7 @@
  * only exists so two devices can exchange edits over the LAN. Neither the
  * local nor the cloud vault depends on any external server.
  */
-import { isAndroidNative, androidBridge as makeAndroidBridge } from './androidBridge'
+import { isAndroidNative, androidBridge as makeAndroidBridge, androidDeviceName } from './androidBridge'
 
 export type PlatformKind = 'web' | 'desktop' | 'android' | 'ios'
 
@@ -118,6 +118,8 @@ interface DesktopBridge {
   resolveClose?: (action: 'tray' | 'quit' | 'cancel') => Promise<unknown>
   resolveCloseWindow?: () => Promise<unknown>
   osPlatform?: string
+  /** 主机名（主进程 os.hostname()）——配对与设备列表显示它。 */
+  deviceName?: string
   hasTray?: boolean
 }
 
@@ -151,7 +153,7 @@ function detect(): NativeFileBridge {
   const a = window.lumenAndroid
   if (a?.isAndroid) {
     return {
-      kind: 'android', label: '手机', localAuthority: true,
+      kind: 'android', label: androidDeviceName(), localAuthority: true,
       getVault: () => a.getVault(),
       chooseVault: () => a.chooseVault(),
       onVaultChanged: (cb) => a.onVaultChanged(cb),
@@ -164,7 +166,9 @@ function detect(): NativeFileBridge {
   if (!d?.isDesktop) return webBridge
   return {
     kind: 'desktop',
-    label: '电脑',
+    // 真实主机名而不是字面量「电脑」：两台电脑配对后设备列表里全是「电脑」，
+    // 根本分不出谁是谁。主进程通过 additionalArguments 注入。
+    label: (d.deviceName || '').trim() || '电脑',
     localAuthority: true,
     isFirstRun: d.isFirstRun,
     showWelcomeOnLaunch: d.showWelcomeOnLaunch,

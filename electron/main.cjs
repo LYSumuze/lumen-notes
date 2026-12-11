@@ -14,6 +14,7 @@ const { app, BrowserWindow, Tray, nativeImage, dialog, ipcMain, Menu, shell, pow
 const { fork, execFileSync } = require('node:child_process')
 const { fileURLToPath } = require('node:url')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 
 const ROOT = path.resolve(__dirname, '..')
@@ -571,6 +572,8 @@ async function createWindow() {
       // a valid vault and only asks for the start page to be shown.
       additionalArguments: [
       `--lumen-platform=${process.platform}`,
+      // 设备名（主机名）给渲染层用于配对与设备列表；非 ASCII 主机名要编码。
+      `--lumen-device-name=${encodeURIComponent(os.hostname() || 'Lumen Notes')}`,
       ...(firstRun ? ['--lumen-first-run=1'] : []),
       ...(showWelcomeOnLaunch ? ['--lumen-show-welcome=1'] : []),
       ...(trayUsable && tray ? ['--lumen-has-tray=1'] : []),

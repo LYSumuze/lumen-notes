@@ -138,7 +138,7 @@ const vaultListeners = new Set<(vault: string) => void>()
 export function androidBridge(): NativeFileBridge {
   return {
     kind: 'android',
-    label: '手机',
+    label: androidDeviceName(),
     localAuthority: true,
     getVault: async () => (await LumenVault.getVault()).vault,
     chooseVault: async () => {
@@ -157,13 +157,31 @@ export function androidBridge(): NativeFileBridge {
   }
 }
 
-/** Parse the desktop QR / copied link: http://192.168.1.10:18740/?pair=TOKEN */
+/** Parse the desktop QR / copied link: `http://192.168.1.10:18740/?pair=TOKEN`.
+ *  也接受纯地址（`192.168.1.10:18740`、`192.168.1.10`），端口缺省 18740——
+ *  用户手抄地址时几乎不会带 http://。 */
 export function parsePairLink(raw: string): { base: string; token: string } {
   const text = String(raw || '').trim()
-  if (!text) throw new Error('请粘贴配对链接')
+  if (!text) throw new Error('请粘贴配对链接或电脑端地址')
+  const bare = !/^[a-z][a-z0-9+.-]*:\/\//i.test(text)
+  const withScheme = bare ? `http://${text}` : text
   let u: URL
-  try { u = new URL(text) } catch { throw new Error('链接格式不正确') }
+  try { u = new URL(withScheme) } catch { throw new Error('地址格式不正确，例如 192.168.1.10:18740') }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('只支持 http / https 链接')
-  if (!u.hostname) throw new Error('链接缺少主机地址')
-  return { base: u.origin, token: u.searchParams.get('pair') || '' }
+  if (!u.hostname) throw new Error('地址缺少主机地址')
+  // 只有手抄裸地址才补默认端口；显式带 scheme 的完整链接按原样使用。
+  return { base: bare && !u.port ? `${u.protocol}//${u.hostname}:18740` : u.origin,
+    token: u.searchParams.get('pair') || '' }
+}
+
+/** 手机型号：Android 的 UA 一般带 “; Pixel 8 Pro Build/…”，取不到就退回「手机」。
+ *  以前配对名直接是字面量「手机」，同一台电脑上两台手机分不出来。 */
+export function androidDeviceName(): string {
+  try {
+    const ua = navigator.userAgent || ''
+    const m = ua.match(/Android[^;]*;\s*([^;)]+?)(?:\s+Build[/:]|\s*\))/i)
+    const model = (m?.[1] || '').replace(/\s+/g, ' ').trim()
+    if (model && !/^(wv|mobile|tablet)$/i.test(model)) return model.slice(0, 40)
+  } catch { /* fall through */ }
+  return '手机'
 }

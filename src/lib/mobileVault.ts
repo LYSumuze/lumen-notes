@@ -216,7 +216,9 @@ async function convergeAssets(selfId: string) {
   const peer = new Map<string, PeerAsset & { deviceId: string; deviceName: string }>()
   const peerTombs = new Map<string, AssetTombstone & { deviceName: string }>()
   for (const p of peers) {
-    if (p.deviceId === selfId || !p.hasAssets) continue
+    // via==='link' 是「另一台电脑通过链路连到本机所连电脑」的快照。手机跟它
+    // 直接比对会绕过中间那台电脑，两边的 baseHash 对不上，必然报假冲突。
+    if (p.deviceId === selfId || p.via === 'link' || !p.hasAssets) continue
     for (const a of p.assets || []) {
       peer.set(a.path, { ...a, deviceId: p.deviceId, deviceName: p.deviceName })
     }
@@ -373,7 +375,7 @@ async function peerInventory(selfId: string): Promise<{ map: Map<string, Entry>;
     if (!prev || e.at >= prev.at) map.set(e.path, e)
   }
   for (const p of peers) {
-    if (p.deviceId === selfId) continue
+    if (p.deviceId === selfId || p.via === 'link') continue
     count++
     for (const d of p.docs || []) {
       put({

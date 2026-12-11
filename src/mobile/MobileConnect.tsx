@@ -1,12 +1,15 @@
 import { useState } from 'react'
 import { Icon } from '../components/Icons'
 import type { Device } from '../types'
+import { getPeerDeviceId } from '../lib/sync'
 
 export interface MobileConnectProps {
   connected: boolean
   online: boolean
   wsConnected: boolean
   base: string
+  /** 所连电脑的主机名；空串表示还没连上或对方是旧版本。 */
+  hostName?: string
   devices: Device[]
   updates: number
   queued: number
@@ -33,12 +36,16 @@ export function MobileConnect(props: MobileConnectProps) {
   const [addr, setAddr] = useState('')
   const [code, setCode] = useState('')
 
-  const state = props.connected ? '电脑端已连接' : props.online ? '未连接电脑端' : '服务未连接'
+  const state = props.connected ? (props.hostName ? `已连接 ${props.hostName}` : '电脑端已连接') : props.online ? '未连接电脑端' : '服务未连接'
   const sub = props.connected
     ? '实时通道已连接'
     : props.online
       ? '请扫码或粘贴配对链接'
       : '可离线编辑，连接后同步'
+  // 设备列表来自电脑端登记表，第一条往往就是这台手机自己——显示出来只会
+  // 让人以为绑错了设备。
+  const selfId = getPeerDeviceId()
+  const others = props.devices.filter((d) => d.id !== selfId)
 
   const paste = async () => {
     try {
@@ -139,18 +146,21 @@ export function MobileConnect(props: MobileConnectProps) {
       <p className="m-hint">同步只发布到云仓库；「拉取」才会把对端更新收敛到本机。</p>
 
       <div className="m-section">已绑定设备</div>
-      {props.devices.length ? props.devices.map((d) => (
+      {others.length ? others.map((d) => (
         <div className="m-device" key={d.id}>
-          <Icon name={/Android/i.test(d.ua) ? 'device' : 'laptop'} size={20} />
+          <Icon name={/Android|iPhone|Mobile/i.test(d.ua) ? 'device' : 'laptop'} size={20} />
           <div>
             <strong>{d.name || '未命名设备'}</strong>
             <small>{d.ip || '局域网设备'}</small>
           </div>
         </div>
-      )) : <div className="m-hint m-hint-box">还没有绑定设备，扫码或粘贴链接后会自动登记。</div>}
+      )) : <div className="m-hint m-hint-box">{props.hostName ? '目前只有这台手机连着该电脑。' : '还没有绑定设备，扫码或粘贴链接后会自动登记。'}</div>}
 
-      <div className="m-section">当前服务地址</div>
-      <div className="m-hint m-hint-box m-mono">{props.base || '未设置'}</div>
+      <div className="m-section">当前连接</div>
+      <div className="m-hint m-hint-box m-mono">
+        {props.hostName && <div>{props.hostName}</div>}
+        <div>{props.base || '未设置'}</div>
+      </div>
     </div>
   )
 }

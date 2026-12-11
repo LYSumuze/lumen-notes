@@ -21,7 +21,7 @@ import { renderMarkdown } from './lib/markdown'
 import { ScrollSync } from './lib/scrollSync'
 import { db } from './lib/db'
 import type { LocalDoc } from './lib/db'
-import { api, connectSync, clientId, getBase, hasConfiguredBase, setBase, setSession, normalizeBase, adoptLocalBase } from './lib/sync'
+import { api, connectSync, clientId, getBase, hasConfiguredBase, setBase, setSession, setPeerDeviceId, normalizeBase, adoptLocalBase } from './lib/sync'
 import type { SyncConnection, PresenceInfo } from './lib/sync'
 import { bootstrapMirror, mergeTrees, pathsToTree, flattenTree, inScope, fetchUpdates, publishCloud } from './lib/syncEngine'
 import { drafts } from './lib/draft'
@@ -1437,6 +1437,7 @@ export default function App() {
     try {
       const r = await api.pair(code, deviceName())
       setSession(r.session)
+      setPeerDeviceId(r.device?.id || '')
       connRef.current?.close()
       await latest.current.boot()
       showToast('配对成功，已连接电脑仓库')
@@ -1453,6 +1454,7 @@ export default function App() {
       if (token) {
         const r = await api.pair(token, deviceName())
         setSession(r.session)
+        setPeerDeviceId(r.device?.id || '')
       }
       connRef.current?.close()
       await latest.current.boot()
@@ -1480,8 +1482,12 @@ export default function App() {
 
   const syncPeer = useCallback(async () => {
     try {
+      // 先把本机快照推给对方、把对方快照拉进本机 peerCloud，再走一次正常
+      // 「拉取」做收敛并刷 IDB 工作副本。以前这里只交换快照就收工，用户点
+      // 完「立即同步」盘上什么都没变，看起来就是「同步没用」。
       await api.peerLinkSync()
-      showToast('已与另一台电脑交换笔记')
+      await latest.current.fetchNow()
+      showToast('已与另一台电脑同步，对方点「拉取」即可收到本机更新')
       await latest.current.refreshTree()
       void latest.current.refreshSyncStatus()
     } catch (e: any) { showToast('同步失败：' + e.message) }
@@ -1795,6 +1801,7 @@ export default function App() {
         try {
           const r = await api.pair(pairToken, deviceName())
           setSession(r.session)
+          setPeerDeviceId(r.device?.id || '')
           showToast('已绑定到局域网仓库')
         } catch (e: any) { showToast(e.message || '配对失败') }
         history.replaceState({}, '', location.pathname)
@@ -2087,6 +2094,7 @@ export default function App() {
       if (code) {
         const r = await api.pair(code, deviceName())
         setSession(r.session)
+        setPeerDeviceId(r.device?.id || '')
       }
       connRef.current?.close()
       await latest.current.boot()
@@ -2672,6 +2680,9 @@ export default function App() {
           connect={{
             connected, online, wsConnected,
             base: settings.syncTarget || getBase(),
+            // 所连电脑的名字（服务端 /api/info 给的主机名），手机端据此说明
+            // 「已连接谁」，而不是只显示一串 IP。
+            hostName: info?.hostName || '',
             devices, updates: syncStatus.updates, queued: syncStatus.queued,
             onScan: () => void mobileScan(),
             onConnectLink: (raw) => void connectFromLink(raw),
