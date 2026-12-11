@@ -230,8 +230,15 @@ write(path.join(PUBLIC, 'icon.png'), png512)
 write(path.join(PUBLIC, 'icon-512.png'), png512)
 write(path.join(PUBLIC, 'icon-192.png'), PNG.sync.write(iconFor(192)))
 
-// Tray: native 16px base (1:1 at 100% DPI) plus @2x for HiDPI. Electron's
-// nativeImage.createFromPath() picks up the @2x variant automatically.
+// Tray (Windows / Linux only): native 16px base (1:1 at 100% DPI) plus @2x
+// for HiDPI. Electron's nativeImage.createFromPath() picks up the @2x variant
+// automatically. Keep these full-colour — the notification area and Linux
+// panels draw the bitmap as-is.
+//
+// macOS uses a different file on purpose: tray-mac.png / tray-mac@2x.png is a
+// pure-black template glyph that the system inverts for light/dark menu bars.
+// It is NOT generated here — do not point this script at it, or re-running
+// would silently replace the template with the colour artwork.
 write(path.join(__dirname, 'tray.png'), PNG.sync.write(iconFor(16)))
 write(path.join(__dirname, 'tray@2x.png'), PNG.sync.write(iconFor(32)))
 
