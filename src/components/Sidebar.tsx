@@ -7,6 +7,10 @@ import type { AssetInfo, Heading, SearchHit, SidebarTab, TreeNode, TreeSort } fr
 
 export interface FileActions {
   onOpen: (path: string) => void
+  /** Phone row tap: first tap selects, second tap opens. Falls back to onOpen. */
+  onTapNote?: (path: string) => void
+  /** Phone asset row tap: first tap selects, second tap previews. */
+  onTapAsset?: (path: string) => void
   onNewFile: (dir?: string) => void
   onNewFolder: (dir?: string) => void
   onRename: (node: TreeNode) => void
@@ -18,8 +22,8 @@ export interface FileActions {
   onNodeMenu?: (node: TreeNode) => void
 }
 
-function TreeItem({ node, depth, currentPath, activeAsset, actions }: {
-  node: TreeNode; depth: number; currentPath: string; activeAsset: string | null; actions: FileActions
+function TreeItem({ node, depth, currentPath, armedPath, activeAsset, actions }: {
+  node: TreeNode; depth: number; currentPath: string; armedPath: string; activeAsset: string | null; actions: FileActions
 }) {
   const [open, setOpen] = useState(depth < 2)
   const [menu, setMenu] = useState(false)
@@ -34,7 +38,13 @@ function TreeItem({ node, depth, currentPath, activeAsset, actions }: {
   // menu on the attachment folders.
   const head = node.path.replace(/\\/g, '/').split('/')[0]
   const isImgScope = isFolder && head.replace(/[.\s]+$/g, '').toLowerCase() === 'img'
-  const active = isAsset ? node.path === activeAsset : node.path === currentPath
+  // Phone: only the row the user armed (first tap) is highlighted. The last
+  // opened note / previewed image must NOT keep a marker after returning, so
+  // currentPath / activeAsset are ignored on mobile and only armed counts.
+  const armed = !!armedPath && node.path === armedPath && !isFolder
+  const active = isAsset
+    ? ((actions.mobile ? false : node.path === activeAsset) || armed)
+    : ((actions.mobile ? false : node.path === currentPath) || armed)
 
   // 用 mousedown 而非 click：相邻按钮的 stopPropagation 会挡住 click 冒泡到
   // document，导致已打开的菜单关不掉。行内边界保证点本行/菜单内部不误关。
@@ -51,15 +61,17 @@ function TreeItem({ node, depth, currentPath, activeAsset, actions }: {
     <div className="tree-group">
       <div
         ref={rowRef}
-        className={`tree-row ${isAsset ? 'asset' : ''} ${active ? 'active' : ''}`}
+        className={`tree-row ${isAsset ? 'asset' : ''} ${active ? 'active' : ''} ${armed ? 'armed' : ''}`}
         style={{ paddingLeft: 8 + depth * 14 }}
         onClick={() => {
           setMenu(false)
           if (isFolder) setOpen((v) => !v)
           else if (isAsset) {
-            // Touch has no reliable double-tap: open the image on first tap.
-            if (actions.mobile) actions.onPreviewAsset(node.path)
-          } else actions.onOpen(node.path)
+            // Phone: mirror notes — first tap selects, second tap previews.
+            if (actions.mobile && actions.onTapAsset) actions.onTapAsset(node.path)
+            else if (actions.mobile) actions.onPreviewAsset(node.path)
+          } else if (actions.onTapNote) actions.onTapNote(node.path)
+          else actions.onOpen(node.path)
         }}
         onDoubleClick={() => { if (isAsset && !actions.mobile) actions.onPreviewAsset(node.path) }}
       >
@@ -93,7 +105,7 @@ function TreeItem({ node, depth, currentPath, activeAsset, actions }: {
       {isFolder && open && (
         <div>
           {(node.children || []).map((child) => (
-            <TreeItem key={child.path} node={child} depth={depth + 1} currentPath={currentPath} activeAsset={activeAsset} actions={actions} />
+            <TreeItem key={child.path} node={child} depth={depth + 1} currentPath={currentPath} armedPath={armedPath} activeAsset={activeAsset} actions={actions} />
           ))}
           {!node.children?.length && <div className="tree-empty" style={{ paddingLeft: 26 + depth * 14 }}>空文件夹</div>}
         </div>
@@ -111,8 +123,8 @@ const SORT_OPTIONS: { id: TreeSort; label: string }[] = [
   { id: 'size-asc', label: '从小到大' },
 ]
 
-export function FileTree({ tree, currentPath, vault, scopeLabel, sort, onSort, actions, showImgFolder, imgDir, imgAssets, activeAsset }: {
-  tree: TreeNode[]; currentPath: string; vault: string; scopeLabel?: string
+export function FileTree({ tree, currentPath, armedPath, vault, scopeLabel, sort, onSort, actions, showImgFolder, imgDir, imgAssets, activeAsset }: {
+  tree: TreeNode[]; currentPath: string; armedPath?: string; vault: string; scopeLabel?: string
   sort: TreeSort; onSort: (m: TreeSort) => void; actions: FileActions; showImgFolder?: boolean
   imgDir?: string; imgAssets?: AssetInfo[]; activeAsset?: string | null
 }) {
@@ -186,7 +198,7 @@ export function FileTree({ tree, currentPath, vault, scopeLabel, sort, onSort, a
       {scopeLabel && <div className="scope-hint">同步范围：{scopeLabel}</div>}
       <div className="tree-scroll">
         {visible.length ? visible.map((n) => (
-          <TreeItem key={n.path} node={n} depth={0} currentPath={currentPath} activeAsset={activeAsset || null} actions={actions} />
+          <TreeItem key={n.path} node={n} depth={0} currentPath={currentPath} armedPath={armedPath || ''} activeAsset={activeAsset || null} actions={actions} />
         )) : <div className="empty-hint">还没有笔记，点右上角 + 新建一篇</div>}
       </div>
     </div>

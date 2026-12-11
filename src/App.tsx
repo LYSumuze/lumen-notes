@@ -439,6 +439,15 @@ export default function App() {
    * highlighting that row made the list look as if it had been tapped.
    */
   const [listActive, setListActive] = useState('')
+  /** Phone note tree: first tap selects (highlights) a note, second tap on the
+   *  same row actually opens it. Kept in a ref as well so the tap callback can
+   *  compare without going stale inside its useMemo. */
+  const [armedPath, setArmedPath] = useState('')
+  const armedRef = useRef('')
+  /** Phone: image refs of the ARMED note, so selecting it (first tap) already
+   *  reveals its img/ folder without opening the editor. */
+  const [armedNotePath, setArmedNotePath] = useState('')
+  const [armedImgRefs, setArmedImgRefs] = useState<string[]>([])
   const dirtyRef = useRef(false)
   const onlineRef = useRef(false)
   const treeRef = useRef<TreeNode[]>([])
@@ -481,8 +490,52 @@ export default function App() {
    *  full-screen editor. boot()'s restoreLastDoc uses loadFile() directly, so
    *  a cold start still lands on the notes tab, not inside a note. */
   const mobileOpenDoc = useCallback(async (path: string) => {
+    armedRef.current = ''
+    setArmedPath('')
+    // img/ must follow the note the user actually opened, never a stale armed
+    // one (e.g. opened from the ⋯ sheet without selecting first).
+    setArmedNotePath('')
+    setArmedImgRefs([])
     await latest.current.loadFile(path)
     if (MOBILE) { setMPane('edit'); setMEditorOpen(true) }
+  }, [])
+
+  /** Phone: read a note's saved text so its img/ folder appears on the FIRST
+   *  tap (select), without opening the editor or disturbing the live buffer. */
+  const loadArmedAssets = useCallback(async (path: string) => {
+    let text = ''
+    try { text = (await db.getDoc(path))?.content || '' } catch { /* not cached yet */ }
+    if (!text && hasMobileVault()) {
+      try { text = (await localVault.readDoc(path)) || '' } catch { /* unreadable */ }
+    }
+    if (armedRef.current !== path) return  // user moved to another row meanwhile
+    setArmedNotePath(path)
+    setArmedImgRefs(text ? noteImageRefs(text, noteAssetDir(path)) : [])
+  }, [])
+
+  /** Phone tree two-step tap: 1st tap arms/selects the row (and reveals the
+   *  note's img/), 2nd tap on the SAME row opens it. A different row moves the
+   *  selection instead. Folder expand and the ⋯ sheet stay single-tap. */
+  const mobileTapNote = useCallback((path: string) => {
+    if (armedRef.current === path) { void mobileOpenDoc(path); return }
+    armedRef.current = path
+    setArmedPath(path)
+    void loadArmedAssets(path)
+  }, [mobileOpenDoc, loadArmedAssets])
+
+  /** Phone img/ tree: images use the same two-step tap as notes so browsing a
+   *  folder never opens a picture by accident. */
+  const mobileTapAsset = useCallback((path: string) => {
+    if (armedRef.current === path) {
+      armedRef.current = ''
+      setArmedPath('')
+      setPreviewAsset(path)
+      setMPane('read')
+      setMEditorOpen(true)
+      return
+    }
+    armedRef.current = path
+    setArmedPath(path)
   }, [])
 
   if (!syncRef.current) {
@@ -644,13 +697,12 @@ export default function App() {
       setAssets(r.assets || [])
     } catch { /* 附件清单非关键，忽略 */ }
   }, [])
-  const imgDir = currentPath ? noteAssetDir(currentPath) : ''
   // 只列已保存笔记引用的图片；磁盘清单补上大小/时间，找不到时用虚拟节点
   // （图片可能已被回收，/raw 会回退到 .lumen-history/assets/ 的备份）。
-  const imgAssets = useMemo<AssetInfo[]>(() => {
-    if (!savedAssetRefs.length) return []
+  const refsToAssets = useCallback((refs: string[]): AssetInfo[] => {
+    if (!refs.length) return []
     const out: AssetInfo[] = []
-    for (const raw of savedAssetRefs) {
+    for (const raw of refs) {
       // Markdown may store the URI-encoded form; the inventory holds the real
       // disk name. Prefer the exact inventory path so the tree node and /raw
       // always address one and the same file.
@@ -661,8 +713,17 @@ export default function App() {
       out.push(hit || { path: p, hash: '', size: 0, mtime: 0 })
     }
     return out
-  }, [savedAssetRefs, assets])
+  }, [assets])
+  const imgDir = currentPath ? noteAssetDir(currentPath) : ''
+  const imgAssets = useMemo(() => refsToAssets(savedAssetRefs), [refsToAssets, savedAssetRefs])
   const showImgFolder = !!imgDir && imgAssets.length > 0
+  // Phone: while a note is armed (first tap), img/ reflects THAT note so the
+  // folder shows on selection instead of only after opening and going back.
+  // On the phone `assets` is always empty (SAF images), so armed refs map to
+  // virtual nodes exactly like savedAssetRefs do.
+  const mobileImgDir = armedNotePath ? noteAssetDir(armedNotePath) : imgDir
+  const mobileImgAssets = armedNotePath ? refsToAssets(armedImgRefs) : imgAssets
+  const mobileShowImgFolder = !!mobileImgDir && mobileImgAssets.length > 0
 
   /** Replace the editor buffer with the externally rewritten disk copy. */
   const adoptDiskContent = useCallback(async (
@@ -2353,6 +2414,10 @@ export default function App() {
     ...fileActions,
     mobile: true,
     onOpen: (p: string) => void mobileOpenDoc(p),
+    /** Only the tree ROW is two-step; the ⋯ sheet's 打开 stays onOpen. */
+    onTapNote: (p: string) => void mobileTapNote(p),
+    /** Phone image rows: first tap selects, second tap previews. */
+    onTapAsset: (p: string) => void mobileTapAsset(p),
     onNewFile: (d?: string) => void latest.current.newFile(d, true),
     onPreviewAsset: (p: string) => {
       setPreviewAsset(p)
@@ -2360,7 +2425,7 @@ export default function App() {
       setMEditorOpen(true)
     },
     onNodeMenu: (n: TreeNode) => setMSheet({ kind: 'node', node: n }),
-  }), [fileActions, mobileOpenDoc])
+  }), [fileActions, mobileOpenDoc, mobileTapNote, mobileTapAsset])
 
   const startResize = (e: ReactMouseEvent) => {
     e.preventDefault()
@@ -2444,10 +2509,24 @@ export default function App() {
       onInsertImage={(file) => void insertImageFile(file)}
     />
   )
+  /** "返回笔记预览" must land on the note that owns the previewed image, not
+   *  whatever note happened to be open before. On phones the img/ folder can
+   *  belong to a note that was only selected (armed) but never opened, so we
+   *  load that note first; its applyDoc() clears previewAsset and swaps the
+   *  rendered HTML. Desktop keeps the plain close. */
+  const closeAssetPreview = useCallback(() => {
+    const owner = MOBILE ? (armedNotePath || currentPath) : ''
+    if (owner && owner !== currentPath) {
+      void latest.current.loadFile(owner).then(() => { if (MOBILE) setMPane('read') })
+      return
+    }
+    setPreviewAsset(null)
+  }, [armedNotePath, currentPath])
+
   const previewPane = (
     <Preview
       html={rendered.html} containerRef={previewRef}
-      asset={previewAsset} onCloseAsset={() => setPreviewAsset(null)}
+      asset={previewAsset} onCloseAsset={closeAssetPreview}
       onScroll={() => {
         if (MOBILE) {
           // Ignore the visibility-change echo (see switchingRef).
@@ -2462,9 +2541,9 @@ export default function App() {
   )
   const mobileFileTree = treeReady ? (
     <FileTree
-      tree={tree} currentPath={listActive} vault={vaultName}
-      showImgFolder={showImgFolder}
-      imgDir={imgDir} imgAssets={imgAssets} activeAsset={previewAsset}
+      tree={tree} currentPath={listActive} armedPath={armedPath} vault={vaultName}
+      showImgFolder={mobileShowImgFolder}
+      imgDir={mobileImgDir} imgAssets={mobileImgAssets} activeAsset={previewAsset}
       scopeLabel={settings.scope !== 'vault' ? scopeLabel : undefined}
       sort={settings.treeSort} onSort={(v) => updateSettings({ treeSort: v })}
       actions={mobileFileActions}

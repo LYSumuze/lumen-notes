@@ -4,7 +4,7 @@
  * notes with the sync service completely unreachable.
  * API / WebSocket traffic is never cached.
  */
-const CACHE = 'lumen-shell-v88'
+const CACHE = 'lumen-shell-v91'
 const isApi = (u) => /^\/(api|health|raw|ws)(\/|$)/.test(u.pathname)
 
 self.addEventListener('install', (event) => {
