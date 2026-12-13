@@ -40,6 +40,27 @@ export const LumenScan = registerPlugin<LumenScanPlugin>('LumenScan')
 export const isAndroidNative = () =>
   Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android'
 
+/**
+ * Open a link OUTSIDE the WebView. A markdown `<a target="_blank">` tapped in
+ * Capacitor either does nothing or navigates the app's own WebView to the site,
+ * which strands the user with no way back. Handing the URL to the OS browser
+ * keeps the app's route and vault state intact.
+ */
+export async function openExternalUrl(url: string): Promise<boolean> {
+  try {
+    const u = new URL(String(url))
+    if (!['http:', 'https:', 'mailto:'].includes(u.protocol)) return false
+  } catch { return false }
+  if (typeof window === 'undefined') return false
+  // Capacitor's WebView client intercepts the reserved `_system` target and
+  // hands the URL to Android ACTION_VIEW (the OS browser). A plain `_blank`
+  // would instead navigate the app's own WebView and strand the user.
+  // On desktop / plain browser `_system` is not special, so fall back to a
+  // normal new tab there.
+  window.open(url, isAndroidNative() ? '_system' : '_blank', 'noopener,noreferrer')
+  return true
+}
+
 /** Best-effort real storage path of the SAF vault, for the exported log.
  *  Empty when the provider has no real path (cloud / download provider). */
 export const androidVaultPath = async (): Promise<string> => {

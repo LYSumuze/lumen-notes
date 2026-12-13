@@ -402,10 +402,11 @@ function buildMenu() {
         { role: 'hideOthers', label: '隐藏其他' },
         { role: 'unhide', label: '显示全部' },
         { type: 'separator' },
-        // 显式 accelerator + click：Cmd+Q 调 app.quit() 走 before-quit 的
-        // 未保存检查链路（实测验证可用）。不用 role:'quit'——macOS 上多个
-        // role:quit 抢 accelerator，系统级行为不可控，曾导致 Cmd+Q 没反应。
-        { label: '退出 Lumen Notes', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() },
+        // Cmd+Q 与所有快捷键一样由渲染层全局 keydown 接管（见 App.tsx）：
+        // 这里只显示文字提示、不绑原生 accelerator。macOS 上系统保留键
+        // Cmd+Q 经原生 accelerator 的行为不可控，曾导致未保存时不弹提示。
+        // 菜单点击仍走 app.quit() → before-quit 的未保存检查链路。
+        { label: hint('退出 Lumen Notes', '⌘Q'), click: () => app.quit() },
       ],
     },
     {
@@ -746,6 +747,16 @@ if (!app.requestSingleInstanceLock()) {
     return vaultPath
   })
   ipcMain.handle('reveal-vault', () => shell.openPath(vaultPath))
+
+  // 渲染层显式请求打开外部链接。渲染进程不能直接访问 shell，统一走这里；
+  // 只放行用户可见的协议，其余（file:/javascript:/自定义 scheme）拒绝。
+  ipcMain.handle('open-external', (_event, rawUrl) => {
+    let u
+    try { u = new URL(String(rawUrl)) } catch { return false }
+    if (!['http:', 'https:', 'mailto:'].includes(u.protocol)) return false
+    void shell.openExternal(u.toString())
+    return true
+  })
   /** Highlight an exported diagnostic report in Explorer. Display only: never
    *  opens or executes the file itself, and rejects unknown/missing paths. */
   ipcMain.handle('reveal-path', (_event, p) => {

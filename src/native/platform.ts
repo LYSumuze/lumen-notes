@@ -16,7 +16,7 @@
  * only exists so two devices can exchange edits over the LAN. Neither the
  * local nor the cloud vault depends on any external server.
  */
-import { isAndroidNative, androidBridge as makeAndroidBridge, androidDeviceName } from './androidBridge'
+import { isAndroidNative, androidBridge as makeAndroidBridge, androidDeviceName, openExternalUrl } from './androidBridge'
 
 export type PlatformKind = 'web' | 'desktop' | 'android' | 'ios'
 
@@ -72,6 +72,8 @@ export interface NativeFileBridge {
   revealVault?: () => Promise<unknown>
   /** Desktop only: reveal an exported diagnostic report in the file manager. */
   revealPath?: (p: string) => Promise<unknown>
+  /** Open an external link in the system browser (http(s) / mailto). */
+  openExternal?: (url: string) => Promise<unknown>
   /** Fresh install with no configured vault yet: Welcome starts on the picker step. */
   isFirstRun?: boolean
   /** Uninstall + keep personal data + reinstall: reopen the start page while
@@ -112,6 +114,7 @@ interface DesktopBridge {
   acceptVault: () => Promise<unknown>
   revealVault: () => Promise<unknown>
   revealPath: (p: string) => Promise<unknown>
+  openExternal?: (url: string) => Promise<unknown>
   onVaultChanged: (cb: (vault: string) => void) => () => void
   onCommand?: (cb: (id: string) => void) => () => void
   onOpenPath?: (cb: (path: string) => void) => () => void
@@ -149,6 +152,10 @@ const webBridge: NativeFileBridge = {
   getVault: async () => '',
   chooseVault: async () => null,
   onVaultChanged: () => () => {},
+  // Plain-browser fallback: a normal new tab is the least surprising behaviour.
+  openExternal: async (url) => {
+    if (typeof window !== 'undefined') window.open(url, '_blank', 'noopener,noreferrer')
+  },
 }
 
 function detect(): NativeFileBridge {
@@ -161,10 +168,15 @@ function detect(): NativeFileBridge {
       chooseVault: () => a.chooseVault(),
       onVaultChanged: (cb) => a.onVaultChanged(cb),
       vaultFs: a.vaultFs,
+      openExternal: (url) => openExternalUrl(url),
     }
   }
   // Capacitor shell: the two local plugins implement the same contract.
-  if (isAndroidNative()) return makeAndroidBridge()
+  if (isAndroidNative()) {
+    const b = makeAndroidBridge()
+    b.openExternal = (url) => openExternalUrl(url)
+    return b
+  }
   const d = window.lumenDesktop
   if (!d?.isDesktop) return webBridge
   return {
@@ -184,6 +196,7 @@ function detect(): NativeFileBridge {
     onVaultChanged: (cb) => d.onVaultChanged(cb),
     revealVault: () => d.revealVault(),
     revealPath: (p) => d.revealPath?.(p) ?? Promise.resolve(),
+    openExternal: (url) => d.openExternal?.(url) ?? openExternalUrl(url),
     onCommand: d.onCommand,
     onOpenPath: d.onOpenPath,
     onAskClose: d.onAskClose,
@@ -239,3 +252,5 @@ export const deviceLabel = () => bridge.label
 /** Desktop only: highlight a file in the OS file manager. */
 export const revealPath = (p: string) =>
   typeof window === 'undefined' ? Promise.resolve() : (window.lumenDesktop?.revealPath?.(p) ?? Promise.resolve())
+/** Open an external http(s)/mailto link in the OS browser, never in-app. */
+export const openExternal = (url: string): Promise<unknown> => bridge.openExternal?.(url) ?? openExternalUrl(url)

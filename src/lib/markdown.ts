@@ -299,16 +299,11 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
   return defaultImage ? defaultImage(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options)
 }
 
-// External links open in a new tab; internal/wiki links are handled by the app.
-const defaultLinkOpen = md.renderer.rules.link_open || ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options))
-md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-  const href = tokens[idx].attrGet('href') || ''
-  if (/^https?:/i.test(href)) {
-    tokens[idx].attrSet('target', '_blank')
-    tokens[idx].attrSet('rel', 'noopener noreferrer')
-  }
-  return defaultLinkOpen(tokens, idx, options, env, self)
-}
+// Links are rendered as plain <a href>. Preview.handleClick intercepts every
+// anchor and routes http(s)/mailto to the OS browser via the platform bridge.
+// We deliberately do NOT set target="_blank": in the Capacitor WebView that
+// either does nothing or navigates the app page itself, stranding the user.
+// (md.renderer.rules.link_open is intentionally left untouched.)
 
 /* ------------------------------------------------------------------ *
  * Static-site frontmatter (GitHub Pages / Hexo / Jekyll).

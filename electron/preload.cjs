@@ -49,6 +49,8 @@ contextBridge.exposeInMainWorld('lumenDesktop', {
   acceptVault: () => ipcRenderer.invoke('accept-vault'),
   revealVault: () => ipcRenderer.invoke('reveal-vault'),
   revealPath: (p) => ipcRenderer.invoke('reveal-path', p),
+  /** 用系统浏览器打开外部链接（笔记里的 http(s) / mailto）。 */
+  openExternal: (url) => ipcRenderer.invoke('open-external', url),
   onAskClose: (cb) => {
     const handler = () => cb()
     ipcRenderer.on('ask-close', handler)

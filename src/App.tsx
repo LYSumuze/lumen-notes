@@ -2369,6 +2369,22 @@ export default function App() {
   // Global shortcuts work in every pane, not only inside CodeMirror.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      // ⌘Q 由渲染层接管（桌面菜单不绑原生 accelerator）：先跑未保存检查，
+      // 通过则 resolveClose('quit')，取消则 resolveClose('cancel')。
+      // 若已有模态框（保存选择等）开着，交给它自己处理，避免重复弹窗覆盖 resolver。
+      const quitMod = osPlatform() === 'darwin' ? e.metaKey : e.ctrlKey
+      const quitKey = DESKTOP && quitMod && !e.shiftKey && !e.altKey && (e.key === 'q' || e.key === 'Q')
+      if (quitKey && !(paletteOpenRef.current || settingsOpenRef.current || historyOpenRef.current || inputReq || confirmReq || saveChoiceReq || draftChoiceReq)) {
+        e.preventDefault()
+        e.stopPropagation()
+        void (async () => {
+          try {
+            if (!(await latest.current.guardUnsaved())) { await resolveClose('cancel'); return }
+            await resolveClose('quit')
+          } catch { /* 检查出错时保持应用运行，不静默退出 */ }
+        })()
+        return
+      }
       if (paletteOpenRef.current || settingsOpenRef.current || historyOpenRef.current || inputReq || confirmReq || saveChoiceReq || draftChoiceReq) {
         if (e.key === 'Escape' && (inputReq || confirmReq || saveChoiceReq || draftChoiceReq)) return
         return
