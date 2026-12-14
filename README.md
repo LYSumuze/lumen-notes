@@ -76,7 +76,7 @@ node scripts/build-android.cjs
 - 手动触发：Actions →「全平台构建与发布」→ Run workflow，填写 `tag`；可勾选「预发布」。可重复对同一个 tag（如 `v0.1.0`）运行，会覆盖同名 Release 资产，便于修复后重发。
 - 普通 push 到 `main` 不触发构建，避免无意义的 runner 消耗。
 
-流程是：先建草稿 Release → 四端各自把安装包和同名 `.sha256` 直接上传 → 全部成功后转为正式发布；任一步失败会删除草稿 Release（保留 tag）。发布使用仓库内置的 `GITHUB_TOKEN`，不需要个人访问令牌。
+流程是：先创建正式 Release 并写好说明 → 四端各自把安装包和同名 `.sha256` 直接上传，**互不等待**。macOS 用 `macos-latest` runner，若排队较久，其他平台会先出现在 Release 中，DMG 随后补传；Release 说明里也写明了这一点。发布使用仓库内置的 `GITHUB_TOKEN`，不需要个人访问令牌。
 
 ## 数据存储
 

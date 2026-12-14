@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: 创建草稿 Release
+    name: 创建 Release 并写说明
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -66,19 +66,24 @@ jobs:
             echo "- **Windows**：未签名，SmartScreen 提示时点「更多信息 → 仍要运行」。"
             echo "- **Android**：允许安装未知来源应用；升级安装不会清除仓库数据。"
             echo
+            echo "## 上传说明"
+            echo
+            echo "各平台构建完成后独立上传安装包，本 Release 不等待所有平台。若某个安装包暂时缺失，通常是该平台 runner 排队中，请稍后刷新本页。"
+            echo
             echo "## 最近提交"
             echo
             git log -10 --pretty=format:'- %s (%h)'
             echo
           } > release-body.md
-      - name: 创建草稿 Release
+      - name: 创建正式 Release
         uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Lumen Notes ${{ env.RELEASE_TAG }}
           body_path: release-body.md
-          draft: true
+          draft: false
           prerelease: ${{ fromJSON(env.PRERELEASE) }}
+          make_latest: ${{ !fromJSON(env.PRERELEASE) }}
           target_commitish: ${{ github.sha }}
 
   windows:
@@ -110,7 +115,9 @@ jobs:
         uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          draft: true
+          draft: false
+          prerelease: ${{ fromJSON(env.PRERELEASE) }}
+          make_latest: ${{ !fromJSON(env.PRERELEASE) }}
           fail_on_unmatched_files: true
           files: |
             release-win-v5/*.exe
@@ -119,7 +126,7 @@ jobs:
   macos:
     name: macOS (arm64 DMG)
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 60
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -146,7 +153,9 @@ jobs:
         uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          draft: true
+          draft: false
+          prerelease: ${{ fromJSON(env.PRERELEASE) }}
+          make_latest: ${{ !fromJSON(env.PRERELEASE) }}
           fail_on_unmatched_files: true
           files: |
             release-mac/*.dmg
@@ -185,7 +194,9 @@ jobs:
         uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          draft: true
+          draft: false
+          prerelease: ${{ fromJSON(env.PRERELEASE) }}
+          make_latest: ${{ !fromJSON(env.PRERELEASE) }}
           fail_on_unmatched_files: true
           files: |
             release-linux/*.AppImage
@@ -253,35 +264,11 @@ jobs:
         uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          draft: true
+          draft: false
+          prerelease: ${{ fromJSON(env.PRERELEASE) }}
+          make_latest: ${{ !fromJSON(env.PRERELEASE) }}
           fail_on_unmatched_files: true
           files: |
             release-android-v1/*.apk
             release-android-v1/*.apk.sha256
 
-  publish:
-    name: 发布 Release
-    needs: [windows, macos, linux, android]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: 转为正式发布
-        uses: softprops/action-gh-release@v3.0.6
-        with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          draft: false
-          prerelease: ${{ fromJSON(env.PRERELEASE) }}
-          make_latest: ${{ !fromJSON(env.PRERELEASE) }}
-
-  cleanup:
-    name: 失败时清理草稿
-    if: failure() || cancelled()
-    needs: [prepare, windows, macos, linux, android, publish]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: 删除草稿 Release（保留 tag）
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ env.RELEASE_TAG }}
-        run: gh release delete "$TAG" --yes || true
