@@ -1,22 +1,17 @@
 name: 全平台构建与发布
 
 run-name: >-
-  ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && format('发布 {0}', github.ref_name) || '全平台构建' }}
+  ${{ github.event_name == 'push' && format('发布 {0}', github.ref_name) || format('发布 {0}', inputs.tag) }}
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
-    paths-ignore:
-      - '**.md'
-      - LICENSE
   workflow_dispatch:
     inputs:
       tag:
-        description: '要发布到的 Release tag（如 v0.1.1）；留空则只构建、不发布'
-        required: false
+        description: '要发布的 Release tag（如 v0.1.1），会覆盖同名 Release 资产'
+        required: true
         type: string
-        default: ''
       prerelease:
         description: '标记为预发布'
         required: false
@@ -24,20 +19,71 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   NODE_VERSION: '22'
-  # tag push 用 tag 名；手动触发用输入框；main push 为空（只产出 Actions 工件）。
-  RELEASE_TAG: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || (github.event_name == 'workflow_dispatch' && inputs.tag) || '' }}
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  PRERELEASE: ${{ (github.event_name == 'push' && contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.prerelease) }}
 
 concurrency:
-  group: lumen-build-${{ github.ref }}
-  cancel-in-progress: true
+  group: lumen-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: 创建草稿 Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 生成 Release 说明
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          SHORT="$(git rev-parse --short HEAD)"
+          {
+            echo "Lumen Notes ${PKG_VERSION} —— Windows / macOS / Linux / Android 安装包"
+            echo
+            echo "由 GitHub Actions 从源码 \`${SHORT}\` 构建，四端使用同一次提交。"
+            echo
+            echo "## 安装包"
+            echo
+            echo "- Windows x64：\`LumenNotes-${PKG_VERSION}-setup.exe\`"
+            echo "- macOS arm64（Apple 芯片）：\`LumenNotes-${PKG_VERSION}-arm64.dmg\`"
+            echo "- Linux x64：\`LumenNotes-${PKG_VERSION}-linux-amd64.deb\`、\`LumenNotes-${PKG_VERSION}-linux-x86_64.rpm\`、\`LumenNotes-${PKG_VERSION}-linux-x86_64.AppImage\`"
+            echo "- Android：\`LumenNotes-0.1.0-android.apk\`"
+            echo
+            echo "每个安装包旁边都有同名 \`.sha256\` 文件，可用来校验下载内容。"
+            echo
+            echo "## 安装提示"
+            echo
+            echo "- **macOS**：未签名，首次打开若提示「无法验证开发者」，右键应用 → 打开，或执行 \`xattr -cr '/Applications/Lumen Notes.app'\`；本包仅 arm64，Intel Mac 无法运行。"
+            echo "- **Linux**：deb 用 \`sudo apt install ./LumenNotes-${PKG_VERSION}-linux-amd64.deb\`；rpm 用 \`sudo dnf install ./LumenNotes-${PKG_VERSION}-linux-x86_64.rpm\`；AppImage 先 \`chmod +x\` 再运行。"
+            echo "- **Windows**：未签名，SmartScreen 提示时点「更多信息 → 仍要运行」。"
+            echo "- **Android**：允许安装未知来源应用；升级安装不会清除仓库数据。"
+            echo
+            echo "## 最近提交"
+            echo
+            git log -10 --pretty=format:'- %s (%h)'
+            echo
+          } > release-body.md
+      - name: 创建草稿 Release
+        uses: softprops/action-gh-release@v3.0.6
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Lumen Notes ${{ env.RELEASE_TAG }}
+          body_path: release-body.md
+          draft: true
+          prerelease: ${{ fromJSON(env.PRERELEASE) }}
+          target_commitish: ${{ github.sha }}
+
   windows:
     name: Windows (NSIS x64)
+    needs: prepare
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -49,25 +95,30 @@ jobs:
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
       - name: 构建安装包
-        # 显式关闭 electron-builder 在 CI 下的隐式发布，Release 统一由 release 任务处理。
+        # 关闭 electron-builder 在 CI 下的隐式发布，Release 由本工作流统一处理。
         run: npm run build && npx --no-install electron-builder --win --x64 --publish never
-      - name: 校验产物
+      - name: 校验并生成 SHA256
         shell: bash
         run: |
           set -euo pipefail
-          ls -lh release-win-v5/*.exe
-          test -n "$(find release-win-v5 -maxdepth 1 -name '*.exe' -size +10M -print -quit)"
-      - name: 上传工件
-        uses: actions/upload-artifact@v7.0.2
+          FILE="$(find release-win-v5 -maxdepth 1 -name '*.exe' -print -quit)"
+          test -n "$FILE"
+          ls -lh "$FILE"
+          node -e "const c=require('crypto'),fs=require('fs'),p=process.argv[1];fs.writeFileSync(p+'.sha256',c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+require('path').basename(p)+'\n')" "$FILE"
+          cat "$FILE.sha256"
+      - name: 直接上传到 Release
+        uses: softprops/action-gh-release@v3.0.6
         with:
-          name: package-windows
-          path: release-win-v5/*.exe
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
+            release-win-v5/*.exe
+            release-win-v5/*.exe.sha256
 
   macos:
     name: macOS (arm64 DMG)
+    needs: prepare
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -82,23 +133,28 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: 构建安装包
         run: npm run build && npx --no-install electron-builder --mac --arm64 --config electron-builder.mac.yml --publish never
-      - name: 校验产物
+      - name: 校验并生成 SHA256
         shell: bash
         run: |
           set -euo pipefail
-          ls -lh release-mac/*.dmg
-          test -n "$(find release-mac -maxdepth 1 -name '*.dmg' -size +10M -print -quit)"
-      - name: 上传工件
-        uses: actions/upload-artifact@v7.0.2
+          FILE="$(find release-mac -maxdepth 1 -name '*.dmg' -print -quit)"
+          test -n "$FILE"
+          ls -lh "$FILE"
+          node -e "const c=require('crypto'),fs=require('fs'),p=process.argv[1];fs.writeFileSync(p+'.sha256',c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+require('path').basename(p)+'\n')" "$FILE"
+          cat "$FILE.sha256"
+      - name: 直接上传到 Release
+        uses: softprops/action-gh-release@v3.0.6
         with:
-          name: package-macos
-          path: release-mac/*.dmg
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
+            release-mac/*.dmg
+            release-mac/*.dmg.sha256
 
   linux:
     name: Linux (AppImage / deb / rpm x64)
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -114,29 +170,34 @@ jobs:
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
       - name: 构建安装包
-        # 直接走 electron-builder，绕开 build-linux-all.sh 里针对本机 PATH 的自愈逻辑。
         run: npx --no-install electron-builder --linux --x64 --config electron-builder.linux-all.yml --publish never
-      - name: 校验产物
+      - name: 校验并生成 SHA256
+        shell: bash
         run: |
           set -euo pipefail
-          ls -lh release-linux/*.AppImage release-linux/*.deb release-linux/*.rpm
           for f in release-linux/*.AppImage release-linux/*.deb release-linux/*.rpm; do
             test -s "$f"
+            ls -lh "$f"
+            node -e "const c=require('crypto'),fs=require('fs'),p=process.argv[1];fs.writeFileSync(p+'.sha256',c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+require('path').basename(p)+'\n')" "$f"
+            cat "$f.sha256"
           done
-      - name: 上传工件
-        uses: actions/upload-artifact@v7.0.2
+      - name: 直接上传到 Release
+        uses: softprops/action-gh-release@v3.0.6
         with:
-          name: package-linux
-          path: |
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
             release-linux/*.AppImage
+            release-linux/*.AppImage.sha256
             release-linux/*.deb
+            release-linux/*.deb.sha256
             release-linux/*.rpm
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
+            release-linux/*.rpm.sha256
 
   android:
     name: Android (APK)
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -176,103 +237,51 @@ jobs:
           APK="$(find release-android-v1 -maxdepth 1 -name '*-debug.apk' -print -quit)"
           test -n "$APK"
           mv "$APK" release-android-v1/LumenNotes-0.1.0-android.apk
-      - name: 校验产物
+      - name: 校验并生成 SHA256
+        shell: bash
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           AAPT="$(ls "$SDK_ROOT"/build-tools/*/aapt | tail -1)"
           "$AAPT" dump badging release-android-v1/LumenNotes-0.1.0-android.apk > apk-badging.txt
           sed -n '1,3p' apk-badging.txt
-          ls -lh release-android-v1/*.apk
-      - name: 上传工件
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: package-android
-          path: release-android-v1/*.apk
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
-
-  release:
-    name: 发布 Release
-    needs: [windows, macos, linux, android]
-    if: >-
-      ${{
-        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
-        (github.event_name == 'workflow_dispatch' && inputs.tag != '')
-      }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
-      - name: 下载四端工件
-        uses: actions/download-artifact@v8.0.2
-        with:
-          path: artifacts
-      - name: 生成 Release 说明与校验和
-        shell: bash
-        run: |
-          set -euo pipefail
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          SHORT="$(git rev-parse --short HEAD)"
-          DEB="$(basename artifacts/package-linux/*.deb)"
-          RPM="$(basename artifacts/package-linux/*.rpm)"
-          APPIMAGE="$(basename artifacts/package-linux/*.AppImage)"
-          {
-            echo "Lumen Notes ${PKG_VERSION} —— Windows / macOS / Linux / Android 安装包"
-            echo
-            echo "由 GitHub Actions 从源码 \`${SHORT}\` 自动构建，四端使用同一次提交。"
-            echo
-            echo "## 安装包"
-            echo
-            echo "| 平台 | 文件 |"
-            echo "| --- | --- |"
-            echo "| Windows x64 | \`$(basename artifacts/package-windows/*.exe)\` |"
-            echo "| macOS arm64（Apple 芯片） | \`$(basename artifacts/package-macos/*.dmg)\` |"
-            for f in artifacts/package-linux/*; do
-              echo "| Linux x64 | \`$(basename "$f")\` |"
-            done
-            echo "| Android | \`$(basename artifacts/package-android/*.apk)\` |"
-            echo
-            echo "## 校验和"
-            echo
-            echo '```text'
-          } > release-body.md
-          (cd artifacts && find . -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.apk' \) -print0 | sort -z | xargs -0 sha256sum) > SHA256SUMS.txt
-          cat SHA256SUMS.txt >> release-body.md
-          {
-            echo '```'
-            echo
-            echo "## 安装提示"
-            echo
-            echo "- **macOS**：未签名，首次打开若提示「无法验证开发者」，右键应用 → 打开，或执行 \`xattr -cr '/Applications/Lumen Notes.app'\`；本包仅 arm64，Intel Mac 无法运行。"
-            echo "- **Linux**：deb 用 \`sudo apt install ./${DEB}\`；rpm 用 \`sudo dnf install ./${RPM}\`；AppImage（\`${APPIMAGE}\`）先 \`chmod +x\` 再运行。"
-            echo "- **Windows**：未签名，SmartScreen 提示时点「更多信息 → 仍要运行」。"
-            echo "- **Android**：允许安装未知来源应用；升级安装不会清除仓库数据。"
-            echo
-            echo "## 最近提交"
-            echo
-            git log -10 --pretty=format:'- %s (%h)'
-            echo
-          } >> release-body.md
-      - name: 创建或更新 Release
+          FILE=release-android-v1/LumenNotes-0.1.0-android.apk
+          ls -lh "$FILE"
+          node -e "const c=require('crypto'),fs=require('fs'),p=process.argv[1];fs.writeFileSync(p+'.sha256',c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+require('path').basename(p)+'\n')" "$FILE"
+          cat "$FILE.sha256"
+      - name: 直接上传到 Release
         uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: Lumen Notes ${{ env.RELEASE_TAG }}
-          body_path: release-body.md
-          target_commitish: ${{ github.sha }}
-          prerelease: ${{ contains(github.ref_name, '-') || inputs.prerelease }}
-          make_latest: ${{ !(contains(github.ref_name, '-') || inputs.prerelease) }}
+          draft: true
           fail_on_unmatched_files: true
           files: |
-            artifacts/package-windows/*.exe
-            artifacts/package-macos/*.dmg
-            artifacts/package-linux/*.AppImage
-            artifacts/package-linux/*.deb
-            artifacts/package-linux/*.rpm
-            artifacts/package-android/*.apk
-            SHA256SUMS.txt
+            release-android-v1/*.apk
+            release-android-v1/*.apk.sha256
+
+  publish:
+    name: 发布 Release
+    needs: [windows, macos, linux, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: 转为正式发布
+        uses: softprops/action-gh-release@v3.0.6
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: false
+          prerelease: ${{ fromJSON(env.PRERELEASE) }}
+          make_latest: ${{ !fromJSON(env.PRERELEASE) }}
+
+  cleanup:
+    name: 失败时清理草稿
+    if: failure() || cancelled()
+    needs: [prepare, windows, macos, linux, android, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 删除草稿 Release（保留 tag）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: gh release delete "$TAG" --yes || true

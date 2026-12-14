@@ -70,13 +70,13 @@ node scripts/build-android.cjs
 
 ## 云构建（GitHub Actions）
 
-`.github/workflows/build-release.yml` 会在 GitHub 的原生 runner 上并行构建 Windows（NSIS x64）、macOS（arm64 DMG）、Linux（AppImage / deb / rpm x64）和 Android（APK），四端产物都来自同一次提交。
+`.github/workflows/build-release.yml` 会在 GitHub 的原生 runner 上并行构建 Windows（NSIS x64）、macOS（arm64 DMG）、Linux（AppImage / deb / rpm x64）和 Android（APK），四端产物都来自同一次提交，并**直接上传到 GitHub Release，不经过 Actions Artifact**。
 
-- 推送到 `main`：只构建，产物作为 Actions 工件保留 30 天，不发布 Release。
-- 推送 `v*` 标签（例如 `git tag v0.1.1 && git push origin v0.1.1`）：构建后自动创建或更新同名 Release，上传四端安装包和 `SHA256SUMS.txt`。
-- 手动触发：Actions →「全平台构建与发布」→ Run workflow；填 `tag` 就发布到该 Release，留空则只构建；可勾选「预发布」。
+- 推送 `v*` 标签（例如 `git tag v0.1.1 && git push origin v0.1.1`）：自动构建并发布同名 Release。
+- 手动触发：Actions →「全平台构建与发布」→ Run workflow，填写 `tag`；可勾选「预发布」。可重复对同一个 tag（如 `v0.1.0`）运行，会覆盖同名 Release 资产，便于修复后重发。
+- 普通 push 到 `main` 不触发构建，避免无意义的 runner 消耗。
 
-发布使用仓库内置的 `GITHUB_TOKEN`，不需要个人访问令牌。对已有 tag（如 `v0.1.0`）重新运行会覆盖同名 Release 资产，便于修复后重发。GitHub Actions 的工件和 Release 保持原始文件名，下载后可直接安装。
+流程是：先建草稿 Release → 四端各自把安装包和同名 `.sha256` 直接上传 → 全部成功后转为正式发布；任一步失败会删除草稿 Release（保留 tag）。发布使用仓库内置的 `GITHUB_TOKEN`，不需要个人访问令牌。
 
 ## 数据存储
 
