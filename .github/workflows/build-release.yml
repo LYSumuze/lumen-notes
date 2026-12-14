@@ -218,6 +218,9 @@ jobs:
           set -euo pipefail
           PKG_VERSION="$(node -p "require('./package.json').version")"
           SHORT="$(git rev-parse --short HEAD)"
+          DEB="$(basename artifacts/package-linux/*.deb)"
+          RPM="$(basename artifacts/package-linux/*.rpm)"
+          APPIMAGE="$(basename artifacts/package-linux/*.AppImage)"
           {
             echo "Lumen Notes ${PKG_VERSION} —— Windows / macOS / Linux / Android 安装包"
             echo
@@ -227,10 +230,12 @@ jobs:
             echo
             echo "| 平台 | 文件 |"
             echo "| --- | --- |"
-            echo "| Windows x64 | \`LumenNotes-${PKG_VERSION}-setup.exe\` |"
-            echo "| macOS arm64（Apple 芯片） | \`LumenNotes-${PKG_VERSION}-arm64.dmg\` |"
-            echo "| Linux x64 | \`LumenNotes-${PKG_VERSION}-linux-x64.AppImage\` / \`.deb\` / \`.rpm\` |"
-            echo "| Android | \`LumenNotes-0.1.0-android.apk\` |"
+            echo "| Windows x64 | \`$(basename artifacts/package-windows/*.exe)\` |"
+            echo "| macOS arm64（Apple 芯片） | \`$(basename artifacts/package-macos/*.dmg)\` |"
+            for f in artifacts/package-linux/*; do
+              echo "| Linux x64 | \`$(basename "$f")\` |"
+            done
+            echo "| Android | \`$(basename artifacts/package-android/*.apk)\` |"
             echo
             echo "## 校验和"
             echo
@@ -244,7 +249,7 @@ jobs:
             echo "## 安装提示"
             echo
             echo "- **macOS**：未签名，首次打开若提示「无法验证开发者」，右键应用 → 打开，或执行 \`xattr -cr '/Applications/Lumen Notes.app'\`；本包仅 arm64，Intel Mac 无法运行。"
-            echo "- **Linux**：deb 用 \`sudo apt install ./LumenNotes-${PKG_VERSION}-linux-amd64.deb\`；rpm 用 \`sudo dnf install ./LumenNotes-${PKG_VERSION}-linux-x86_64.rpm\`；AppImage 先 \`chmod +x\` 再运行。"
+            echo "- **Linux**：deb 用 \`sudo apt install ./${DEB}\`；rpm 用 \`sudo dnf install ./${RPM}\`；AppImage（\`${APPIMAGE}\`）先 \`chmod +x\` 再运行。"
             echo "- **Windows**：未签名，SmartScreen 提示时点「更多信息 → 仍要运行」。"
             echo "- **Android**：允许安装未知来源应用；升级安装不会清除仓库数据。"
             echo
