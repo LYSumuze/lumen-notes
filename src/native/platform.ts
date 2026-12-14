@@ -93,8 +93,8 @@ export interface NativeFileBridge {
   onAskCloseWindow?: (cb: () => void) => () => void
   /** 告诉主进程关闭意图：tray=最小化到托盘，quit=退出，cancel=撤销关闭。 */
   resolveClose?: (action: 'tray' | 'quit' | 'cancel') => Promise<unknown>
-  /** 告诉主进程未保存检查已通过：真正关闭窗口（⌘W）。 */
-  resolveCloseWindow?: () => Promise<unknown>
+  /** 告诉主进程 ⌘W 答复：无参=通过并隐藏窗口，'cancel'=撤销询问、窗口保持原样。 */
+  resolveCloseWindow?: (action?: 'cancel') => Promise<unknown>
   /** 真实 process.platform（桌面端）；UI 不再从 userAgent 猜操作系统。 */
   osPlatform?: string
   /** 托盘图标是否真的可见（不是仅构造了 Tray 对象）。 */
@@ -122,7 +122,7 @@ interface DesktopBridge {
   onAskQuit?: (cb: () => void) => () => void
   onAskCloseWindow?: (cb: () => void) => () => void
   resolveClose?: (action: 'tray' | 'quit' | 'cancel') => Promise<unknown>
-  resolveCloseWindow?: () => Promise<unknown>
+  resolveCloseWindow?: (action?: 'cancel') => Promise<unknown>
   osPlatform?: string
   /** 主机名（主进程 os.hostname()）——配对与设备列表显示它。 */
   deviceName?: string
@@ -203,7 +203,7 @@ function detect(): NativeFileBridge {
     onAskQuit: d.onAskQuit,
     onAskCloseWindow: d.onAskCloseWindow,
     resolveClose: (a) => d.resolveClose?.(a) ?? Promise.resolve(),
-    resolveCloseWindow: () => d.resolveCloseWindow?.() ?? Promise.resolve(),
+    resolveCloseWindow: (a) => d.resolveCloseWindow?.(a) ?? Promise.resolve(),
     osPlatform: d.osPlatform,
     hasTray: d.hasTray,
   }
@@ -230,8 +230,8 @@ export const onAskQuit = (cb: () => void) => bridge.onAskQuit?.(cb) ?? (() => {}
 export const onAskCloseWindow = (cb: () => void) => bridge.onAskCloseWindow?.(cb) ?? (() => {})
 /** 告诉主进程关闭意图。 */
 export const resolveClose = (action: 'tray' | 'quit' | 'cancel') => bridge.resolveClose?.(action) ?? Promise.resolve()
-/** 告诉主进程未保存检查已通过：真正关闭窗口（⌘W）。 */
-export const resolveCloseWindow = () => bridge.resolveCloseWindow?.() ?? Promise.resolve()
+/** 告诉主进程 ⌘W 答复：无参=通过并隐藏窗口，'cancel'=撤销询问、窗口保持原样。 */
+export const resolveCloseWindow = (action?: 'cancel') => bridge.resolveCloseWindow?.(action) ?? Promise.resolve()
 /** 真实操作系统标识；非桌面端返回空串。 */
 export const osPlatform = () => bridge.osPlatform || ''
 /** Whether the current platform is macOS, from the shell's real process.platform

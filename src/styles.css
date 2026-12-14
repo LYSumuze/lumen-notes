@@ -880,9 +880,19 @@ kbd {
   border-bottom: 1px solid var(--border); margin-bottom: 6px;
 }
 .vcs-row { padding: 9px 10px; margin-bottom: 2px; }
+.vcs-row:disabled { cursor: default; opacity: .55; }
 .tag.local { color: var(--accent); background: var(--accent-soft); }
 .tag.cloud { color: var(--text-muted); background: var(--bg-tertiary); }
 .tag.merged { color: var(--ok); background: rgba(126, 198, 153, .14); }
+/* 对比说明：明确告诉用户分屏两侧是谁，杜绝"两端一致"被误读成手机电脑一致 */
+.compare-note {
+  flex: 0 0 auto; display: flex; align-items: flex-start; gap: 7px;
+  padding: 8px 12px; font-size: 11.5px; line-height: 1.5;
+  color: var(--text-muted); background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+}
+.compare-note svg { flex: 0 0 auto; margin-top: 1px; }
+.compare-note.conflict { color: var(--accent); background: var(--accent-soft); }
 .vcs-actions {
   flex: 0 0 auto; display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
   padding: 10px 14px; border-top: 1px solid var(--border);
@@ -2078,6 +2088,7 @@ html[data-platform="android"] .phone-history .vcs-row {
   border: 1px solid var(--border); border-radius: 10px; background: var(--bg-secondary);
 }
 html[data-platform="android"] .phone-history .vcs-row.active { border-color: var(--accent); background: var(--accent-soft); }
+html[data-platform="android"] .phone-history .vcs-row:disabled { opacity: .55; }
 html[data-platform="android"] .phone-history .history-time { font-size: 13px; }
 html[data-platform="android"] .phone-history .history-size { font-size: 11px; }
 html[data-platform="android"] .phone-history .history-preview { flex: 1 1 auto; min-height: 0; }
@@ -2117,7 +2128,7 @@ html[data-platform="android"] .phone-history .deleted-note { font-size: 12.5px; 
 .m-diff-side b {
   flex: 0 0 auto; font-weight: 600; font-size: 10.5px; padding: 1px 5px;
   border-radius: 4px; color: var(--accent); background: var(--accent-soft);
-  font-family: var(--font-ui);
+  font-family: var(--font-ui); white-space: nowrap;
 }
 .m-diff-side.cloud b { color: var(--ok); background: rgba(126,198,153,.14); }
 .m-diff-side span { flex: 1 1 auto; min-width: 0; }

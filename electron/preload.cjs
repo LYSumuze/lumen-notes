@@ -62,14 +62,14 @@ contextBridge.exposeInMainWorld('lumenDesktop', {
     ipcRenderer.on('ask-quit', handler)
     return () => ipcRenderer.removeListener('ask-quit', handler)
   },
-  /** ⌘W「只关窗口」询问：只做未保存检查，确认后 resolveCloseWindow()。 */
+  /** ⌘W「只关窗口」询问：只做未保存检查，通过后 resolveCloseWindow()，取消则 resolveCloseWindow('cancel')。 */
   onAskCloseWindow: (cb) => {
     const handler = () => cb()
     ipcRenderer.on('ask-close-window', handler)
     return () => ipcRenderer.removeListener('ask-close-window', handler)
   },
   resolveClose: (action) => ipcRenderer.invoke('window-close-action', action),
-  resolveCloseWindow: () => ipcRenderer.invoke('window-close-window'),
+  resolveCloseWindow: (action) => ipcRenderer.invoke('window-close-window', action),
   onVaultChanged: (cb) => {
     const handler = (_event, vault) => cb(vault)
     ipcRenderer.on('vault-changed', handler)

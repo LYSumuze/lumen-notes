@@ -281,12 +281,12 @@ export const api = {
   versionConverge: (selfId: string) =>
     request<{
       report: ConvergeReport; conflicts: ConvergeConflict[]
-      assetConflicts: AssetConflict[]; peerCount: number
+      assetConflicts: AssetConflict[]; peerCount: number; peerSeen?: number
     }>('api/versions/converge', { method: 'POST', body: JSON.stringify({ selfId }) }, 30000),
   /** 用户在分屏里选定版本：写回 .md、推进基线、广播给对端。 */
   versionResolve: (body: {
     selfId: string; items: ResolveItem[]
-    assets?: { path: string; choice: 'local' | 'peer' | 'delete' }[]
+    assets?: { path: string; choice: 'local' | 'peer' | 'delete'; deviceId?: string }[]
   }) => request<{
     results: { path: string; ok: boolean; action?: string; error?: string }[]
     assetResults?: { path: string; ok: boolean; action?: string; error?: string }[]

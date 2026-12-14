@@ -135,6 +135,45 @@ export const db = {
     })
   },
 
+  /**
+   * 重命名笔记/文件夹时，把按路径存储的本地时间线、离线版本队列、VCS
+   * 状态缓存一起迁移。只迁移 docs 会让新路径的历史面板为空、旧条目成孤儿，
+   * vcsCache 的 baseHash 基线丢失还会在下次保存时引发误冲突。
+   */
+  async renamePath(from: string, to: string): Promise<void> {
+    if (!from || !to || from === to) return
+    const inRange = (p: string) => p === from || p.startsWith(from + '/')
+    const remap = (p: string) => to + p.slice(from.length)
+    // history / vcsQueue 的 keyPath 都是 id，put 同 id 即覆盖，无需删旧记录
+    for (const e of await db.allHistory()) {
+      if (!inRange(e.path)) continue
+      await db.putHistory({ ...e, path: remap(e.path) })
+    }
+    for (const q of await db.vcsQueueList()) {
+      const p = String(q.path || '')
+      if (!inRange(p)) continue
+      await db.vcsQueuePut({ ...q, path: remap(p) })
+    }
+    // vcsCache 的 keyPath 就是 path：必须写新并显式删旧
+    const idb = await open()
+    await new Promise<void>((resolve, reject) => {
+      const t = idb.transaction('vcsCache', 'readwrite')
+      const s = t.objectStore('vcsCache')
+      const req = s.getAll()
+      req.onsuccess = () => {
+        for (const row of (req.result || []) as any[]) {
+          const p = String(row?.path || '')
+          if (!inRange(p)) continue
+          s.put({ path: remap(p), state: row.state })
+          s.delete(p)
+        }
+      }
+      t.oncomplete = () => resolve()
+      t.onerror = () => reject(t.error)
+      t.onabort = () => reject(t.error)
+    })
+  },
+
   getSetting: <T>(key: string, fallback: T): Promise<T> =>
     tx<any>('settings', 'readonly', (s) => s.get(key)).then((r) => (r ? (r.value as T) : fallback)).catch(() => fallback),
   setSetting: (key: string, value: unknown) => tx<IDBValidKey>('settings', 'readwrite', (s) => s.put({ key, value })),

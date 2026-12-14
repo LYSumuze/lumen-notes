@@ -274,8 +274,13 @@ export function timeline(state: VersionState): TimelineEntry[] {
   const out: TimelineEntry[] = []
   for (const v of all) {
     const prev = out[out.length - 1]
+    // 只有「非空且相等的内容指纹 + 完全相同的内容」才算同一次收敛的两端记录。
+    // 离线队列里的版本 hash 可能暂为空，单靠 hash 相等会把两份不同内容误合并
+    // 成一条并打上「两端一致」的标——这正是历史面板里最容易被误读的假象。
     if (prev && !prev.merged && prev.source !== v.source
-      && prev.hash === v.hash && Math.abs(prev.at - v.at) < 2000) {
+      && prev.hash && v.hash && prev.hash === v.hash
+      && prev.content === v.content
+      && Math.abs(prev.at - v.at) < 2000) {
       out[out.length - 1] = { ...prev, merged: true, reason: '两端一致', message: '已收敛' }
       continue
     }

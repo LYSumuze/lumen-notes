@@ -22,6 +22,7 @@ import {
   type ConvergeConflict, type ConvergeReport, type ResolveItem,
 } from './vcs'
 import type { AssetConflict } from '../types'
+import { invalidateMobileAsset } from './mobileAssets'
 
 const VCS_DIR = '.lumen-vcs'
 const HISTORY_DIR = '.lumen-history'
@@ -232,12 +233,12 @@ async function convergeAssets(selfId: string) {
   const paths = [...new Set([
     ...local.keys(), ...peer.keys(), ...Object.keys(localTombs), ...peerTombs.keys(),
   ])]
-  const conflict = (rel: string, L?: LocalAsset, P?: PeerAsset, deviceName = '另一台设备') => {
+  const conflict = (rel: string, L?: LocalAsset, P?: PeerAsset, deviceName = '另一台设备', deviceId = '') => {
     out.conflicts.push({
       path: rel, localHash: L?.hash || '', peerHash: P?.hash || '',
       localSize: Number(L?.size || 0), localMtime: Number(L?.mtime || 0),
       peerSize: Number(P?.size || 0), peerMtime: Number(P?.mtime || 0),
-      deviceName, at: Date.now(),
+      deviceName, at: Date.now(), deviceId,
     })
   }
   for (const rel of paths) {
@@ -247,7 +248,7 @@ async function convergeAssets(selfId: string) {
       if (!L && !P) continue
       if (lTomb && P) {
         if (!lTomb.hash || P.hash === lTomb.hash) out.deleted++
-        else conflict(rel, undefined, P, peer.get(rel)?.deviceName)
+        else conflict(rel, undefined, P, peer.get(rel)?.deviceName, peer.get(rel)?.deviceId)
         continue
       }
       if (pTomb && L) {
@@ -256,14 +257,14 @@ async function convergeAssets(selfId: string) {
           localTombs[rel] = pTomb
           await writeAssetTombs(localTombs)
           out.deleted++
-        } else conflict(rel, L, undefined, pTomb.deviceName)
+        } else conflict(rel, L, undefined, pTomb.deviceName, pTomb.deviceId)
         continue
       }
       if (lTomb && !P) continue
       if (pTomb && !L) continue
       if (L && P) {
         if (L.hash === P.hash) continue
-        conflict(rel, L, P, peer.get(rel)?.deviceName)
+        conflict(rel, L, P, peer.get(rel)?.deviceName, peer.get(rel)?.deviceId)
         continue
       }
       if (L && !P) {
@@ -276,6 +277,7 @@ async function convergeAssets(selfId: string) {
         try { buf = await api.assetPeerDownload(rel, peer.get(rel)?.deviceId || '') }
         catch { buf = await api.assetDownload(rel) }
         await f.writeBinary!(rel, buf)
+        invalidateMobileAsset(rel)  // 同名附件被覆盖，旧 blob 缓存必须失效
         await clearAssetTomb(rel)
         out.copied++
       }
@@ -549,7 +551,7 @@ export async function resolve(
 /** Attachment conflict choice on a phone: write the local SAF file, then tell
  *  the post office to align the peer snapshot. No .md is touched. */
 export async function resolveAssets(
-  selfId: string, choices: { path: string; choice: 'local' | 'peer' | 'delete' }[],
+  selfId: string, choices: { path: string; choice: 'local' | 'peer' | 'delete'; deviceId?: string }[],
 ): Promise<{ results: { path: string; ok: boolean; error?: string }[] }> {
   const f = nativeFs()
   const results: { path: string; ok: boolean; error?: string }[] = []
@@ -562,10 +564,11 @@ export async function resolveAssets(
         await writeAssetTombs(tombs)
       } else if (c.choice === 'peer') {
         let buf: ArrayBuffer
-        try { buf = await api.assetPeerDownload(c.path) }
+        try { buf = await api.assetPeerDownload(c.path, c.deviceId || '') }
         catch { buf = await api.assetDownload(c.path) }
         if (!f.writeBinary) throw new Error('手机仓库暂不支持写入附件')
         await f.writeBinary(c.path, buf)
+        invalidateMobileAsset(c.path)
         await clearAssetTomb(c.path)
       } else {
         const buf = f.readBinary ? await f.readBinary(c.path) : null

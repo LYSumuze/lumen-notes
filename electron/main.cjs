@@ -685,7 +685,8 @@ if (!app.requestSingleInstanceLock()) {
 
   // ⌘Q / Dock 退出 / 系统关机 → app.quit() → before-quit。先用 preventDefault
   // 拦住，让渲染层跑未保存检查；确认后才真正退出，取消则保持应用运行。
-  // ⌘Q 的菜单项用显式 accelerator + click 调 app.quit() 复用这条链路，
+  // ⌘Q 的按键由渲染层全局 keydown 接管（菜单项只显示 ⌘Q 提示、不带
+  // accelerator，避免 macOS 抢键），点击菜单项则走 app.quit() 复用这条链路；
   // 不再用 role:'quit'（macOS 上由系统处理、行为不可控）。
   app.on('before-quit', (e) => {
     if (quitting) return
@@ -766,9 +767,15 @@ if (!app.requestSingleInstanceLock()) {
     shell.showItemInFolder(target)
     return true
   })
-  /** ⌘W「关窗口」：渲染层未保存检查通过后回报，隐藏窗口（不销毁、不托盘、不退出）。 */
-  ipcMain.handle('window-close-window', () => {
+  /**
+   * ⌘W「关窗口」：渲染层答复。通过则隐藏窗口（不销毁、不托盘、不退出）；
+   * cancel 则只撤销本次询问的兜底定时器、窗口保持原样。
+   * 这是 ⌘W 专用通道：绝不动 closePending / closeTimer / quitTimer，
+   * 否则会顺带清掉窗口 X 或 ⌘Q 正在进行中的询问状态。
+   */
+  ipcMain.handle('window-close-window', (_event, action) => {
     clearTimeout(closeWindowTimer)
+    if (action === 'cancel') return
     if (win && !win.isDestroyed()) win.hide()
   })
   /** 渲染层决定的关闭意图：tray=最小化到托盘，quit=退出应用程序。 */

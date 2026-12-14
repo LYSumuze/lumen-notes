@@ -29,6 +29,7 @@ import { readTreeCache, writeTreeCache, clearTreeCache } from './lib/treeCache'
 import { mlog, logLines } from './lib/mlog'
 import { fnv1a } from './lib/hash'
 import { fsAccess, downloadFile } from './lib/fsAccess'
+import { invalidateMobileAsset } from './lib/mobileAssets'
 import { isDesktopApp, isNativeApp, chooseVault, acceptVault, bridge, isWebBrowser, deviceLabel, isFirstRun, showWelcomeOnLaunch, listVaults, selectVault, createVault, onAskClose, onAskQuit, onAskCloseWindow, resolveClose, resolveCloseWindow, osPlatform, hasSystemTray } from './native/platform'
 import { isAndroidNative, androidVaultConfigured, parsePairLink, LumenScan, readAndroidClipboard, setAndroidStatusBarStyle, androidVaultPath } from './native/androidBridge'
 import { MobileShell } from './mobile/MobileShell'
@@ -323,7 +324,9 @@ export default function App() {
   // 取消则什么都不做，应用保持运行（不托盘、不退出）。
   useEffect(() => onAskCloseWindow(() => {
     void (async () => {
-      if (!(await latest.current.guardUnsaved())) return
+      // 取消也必须回报主进程：否则 requestCloseWindow 的 15 秒兜底定时器
+      // 无人清除，窗口会在用户点「取消」后悄悄被隐藏。
+      if (!(await latest.current.guardUnsaved())) { void resolveCloseWindow('cancel'); return }
       void resolveCloseWindow()
     })()
   }), [])
@@ -457,6 +460,10 @@ export default function App() {
   const inputResolver = useRef<(v: string | null) => void>(() => {})
   const confirmResolver = useRef<(v: boolean) => void>(() => {})
   const saveChoiceResolver = useRef<(v: SaveChoice) => void>(() => {})
+  /** 未保存询问可能同时被多条链路触发（⌘W 询问期间用户又按 ⌘Q）。
+   *  单一 resolver 会被后来的覆盖，先来的 Promise 永久挂起 → 主进程兜底触发。
+   *  复用同一个 inflight Promise，让多个等待者共享一次询问。 */
+  const saveChoiceInflight = useRef<Promise<SaveChoice> | null>(null)
   const draftChoiceResolver = useRef<(v: DraftChoice) => void>(() => {})
   const diskChangeResolver = useRef<(v: DiskChoice) => void>(() => {})
   /**
@@ -478,6 +485,10 @@ export default function App() {
    *  never fire again, leaving the newest edit on disk-never-written. */
   const saveDoneRef = useRef<Promise<void>>(Promise.resolve())
   const lastRemoteNoticeRef = useRef(0)
+  // 上次因 WS 连上而补登云仓库快照的时间。离线时同步只写本设备仓库、
+  // 不登记快照（publishCloud 被在线判断跳过），重连后必须补登记一次，
+  // 对端「拉取」才能发现这个仓库。节流避免抖动重连造成全量重发风暴。
+  const lastSnapshotPubRef = useRef(0)
   const watcherWarnedRef = useRef(false)
   const paletteOpenRef = useRef(false)
   const settingsOpenRef = useRef(false)
@@ -641,10 +652,15 @@ export default function App() {
     confirmResolver.current = resolve
     setConfirmReq({ message, danger })
   }), [])
-  const askSaveChoice = useCallback((message: string) => new Promise<SaveChoice>((resolve) => {
-    saveChoiceResolver.current = resolve
-    setSaveChoiceReq({ message })
-  }), [])
+  const askSaveChoice = useCallback((message: string) => {
+    if (saveChoiceInflight.current) return saveChoiceInflight.current
+    const p = new Promise<SaveChoice>((resolve) => {
+      saveChoiceResolver.current = resolve
+      setSaveChoiceReq({ message })
+    }).finally(() => { saveChoiceInflight.current = null })
+    saveChoiceInflight.current = p
+    return p
+  }, [])
   const askDraftChoice = useCallback((message: string, savedAt: string) => new Promise<DraftChoice>((resolve) => {
     draftChoiceResolver.current = resolve
     setDraftChoiceReq({ message, savedAt })
@@ -1212,7 +1228,12 @@ export default function App() {
       } else if (DESKTOP) {
         try { await api.rename(node.path, next) } catch { /* 磁盘上没有该路径 */ }
       }
-      if (latest.current.currentPath.startsWith(node.path)) {
+      // 磁盘/SAF 搬完后，同步迁移本端按路径存储的历史与 VCS 缓存，
+      // 否则新路径时间线为空、baseHash 基线丢失。失败不影响重命名结果。
+      await db.renamePath(node.path, next).catch(() => {})
+      // 必须带路径边界：folder 'a' 不能把 'abc/x.md' 当成自己的子节点。
+      if (latest.current.currentPath === node.path
+        || latest.current.currentPath.startsWith(node.path + '/')) {
         setCurrentPath(next + latest.current.currentPath.slice(node.path.length))
       }
       await refreshLocalStats()
@@ -1290,8 +1311,23 @@ export default function App() {
     connRef.current = connectSync({
       onStatus: (v) => {
         setWsConnected(v)
-        // A dead socket cannot carry trustworthy peer information.
-        if (!v) setPresence({ peers: [], count: 0 })
+        if (!v) {
+          // A dead socket cannot carry trustworthy peer information.
+          setPresence({ peers: [], count: 0 })
+          // 断线即清除节流标记，保证下一次「真正重连」必定补登一次快照。
+          lastSnapshotPubRef.current = 0
+        } else {
+          // WS 连上（首次或重连）后补登本设备云仓库快照：离线同步过的版本
+          // 当时没能登记，若不补，对端「拉取」会以为没有可拉的仓库。
+          // 此时 session/shellToken 已在 wsUrl 就绪，publishCloud 走 HTTP
+          // 带凭证能成功登记。fire-and-forget + 节流，绝不阻塞连接或 UI；
+          // 节流只挡同一轮 open 的重复触发，断线已清零故不影响真实重连。
+          const now = Date.now()
+          if (now - lastSnapshotPubRef.current > 2000) {
+            lastSnapshotPubRef.current = now
+            void publishCloud(DEVICE_ID, deviceLabel()).catch(() => 0)
+          }
+        }
       },
       onPresence: (p) => setPresence(p),
       onFile: (msg) => {
@@ -1331,6 +1367,11 @@ export default function App() {
         if (msg.clientId === clientId) return // our own resolve echo
         ;(async () => {
           for (const it of msg.items || []) {
+            // 当前笔记有未保存修改时，收敛回写不能碰它：否则会用对端内容
+            // 覆盖磁盘与本地工作副本，编辑器里的 dirty 内容还在内存，下次
+            // 保存就会 baseHash 对不上而 409。对端内容仍留在云端，用户保存后
+            // 下一次拉取会重新拿到；这里整条跳过（含 mirror / applyDoc）。
+            if (it.path === latest.current.currentPath && dirtyRef.current) continue
             if (it.action === 'delete') {
               if (hasMobileVault()) await deleteMobileDoc(it.path, DEVICE_ID).catch(() => {})
               else {
@@ -1666,7 +1707,12 @@ export default function App() {
       const text = report.failed
         ? `拉取完成，但有 ${report.failed} 篇失败`
         : !report.peerCount
-          ? '未连接设备，没有可拉取的云仓库'
+          // peerCount 只统计"发布过快照且此刻 WS 在线"的对端。手机息屏/切后台
+          // 冻结 WS、或电脑服务刚重启清空内存快照，都会让它瞬时为 0，但数据并没丢。
+          // 别一律说"未连接设备"，给出对应可操作的下一步。
+          ? report.peerSeen
+            ? `对端云仓库在，但当前暂时离线；请让该设备回到前台，等它重连后再拉取`
+            : '暂时没有可拉取的云仓库：请在另一台设备点一次「全仓同步」后再拉取'
           : report.updated
             ? `拉取完成：跳过 ${report.unchanged} 篇、拷贝 ${report.copied} 篇、删除 ${report.deleted} 篇，${report.updated} 篇待选版本`
             : `拉取完成：两端云仓库已一致（跳过 ${report.unchanged} 篇、拷贝 ${report.copied} 篇、删除 ${report.deleted} 篇）`
@@ -1697,6 +1743,7 @@ export default function App() {
       let savedPath = rel
       if (hasMobileVault() && fs?.writeBinary) {
         await fs.writeBinary(rel, await file.arrayBuffer())
+        invalidateMobileAsset(rel)  // 覆盖同名图片后立刻刷新预览缓存
       } else {
         const info = await api.assetUpload(rel, file)
         savedPath = info.path

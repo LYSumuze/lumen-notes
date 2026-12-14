@@ -1137,9 +1137,16 @@ app.get('/api/info', (req, res) => {
   })
 })
 
-/* 电脑↔电脑链路端点（注册在 catch-all 之前）。 */
-app.get('/api/peer-link/status', (_req, res) => res.json(linkStatus()))
+/* 电脑↔电脑链路端点（注册在 catch-all 之前，因此必须逐个显式鉴权）。
+ * 这些端点会断链、诱导本机向指定地址外连或触发同步；只有配过对的设备和
+ * 本机外壳可以调用。/api/pair 与 /health 保持公开，链路自动重连也不经过
+ * 这里（它直接请求对端的 /api/pair 与 /ws），所以加鉴权不影响 relink。 */
+app.get('/api/peer-link/status', (req, res) => {
+  if (!isAuthorized(req)) return res.status(401).json({ error: 'unpaired' })
+  res.json(linkStatus())
+})
 app.post('/api/peer-link/connect', async (req, res) => {
+  if (!isAuthorized(req)) return res.status(401).json({ error: 'unpaired' })
   try {
     const url = String(req.body?.url || '').trim()
     const code = String(req.body?.code || '').trim()
@@ -1153,8 +1160,13 @@ app.get('/api/peer-link/snapshot', async (req, res) => {
     res.json(await localCloudSnapshot(LINK_TOKEN, deviceName()))
   } catch (e) { res.status(500).json({ error: e?.message || '读取快照失败' }) }
 })
-app.post('/api/peer-link/disconnect', (_req, res) => { stopLink(); res.json({ ok: true }) })
-app.post('/api/peer-link/sync', async (_req, res) => {
+app.post('/api/peer-link/disconnect', (req, res) => {
+  if (!isAuthorized(req)) return res.status(401).json({ error: 'unpaired' })
+  stopLink()
+  res.json({ ok: true })
+})
+app.post('/api/peer-link/sync', async (req, res) => {
+  if (!isAuthorized(req)) return res.status(401).json({ error: 'unpaired' })
   await Promise.all([linkPublish(), linkPullPeers()])
   res.json(linkStatus())
 })
@@ -1463,6 +1475,63 @@ app.post('/api/folder', async (req, res) => {
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
 
+/**
+ * 重命名后把版本元数据与 .lumen-history 快照一起搬到新路径。
+ * 只删 versions.delete(旧路径) 会让新笔记的本地时间线变空、旧目录成孤儿，
+ * 且 vcsCache/baseHash 基线丢失。以条目自身的 path 为准而不是扫描 vault，
+ * 因此文件夹重命名时子笔记也能一并覆盖。
+ * 尽力而为：单条失败只记日志，绝不让已经成功的 rename 回滚。
+ */
+async function migrateVcsOnRename(fromRel, toRel) {
+  if (!fromRel || !toRel || fromRel === toRel) return
+  const inRange = (p) => p === fromRel || p.startsWith(fromRel + '/')
+  const remap = (p) => toRel + p.slice(fromRel.length)
+
+  // 1) versions 元数据（hash 与路径无关，可直接复用）
+  for (const [rel, meta] of [...versions]) {
+    if (!inRange(rel)) continue
+    versions.delete(rel)
+    versions.set(remap(rel), meta)
+  }
+
+  // 2) 历史快照：当前 vault 内目录 + 旧版本的项目旁目录
+  const roots = [
+    { dir: historyRoot(), keyOf: historyKey },
+    { dir: LEGACY_HISTORY_DIR, keyOf: (r) => legacyHistoryKey(r) },
+  ]
+  for (const root of roots) {
+    let dirs
+    try { dirs = await fsp.readdir(root.dir, { withFileTypes: true }) } catch { continue }
+    for (const d of dirs) {
+      if (!d.isDirectory() || !/^[a-f0-9]{16}$/.test(d.name)) continue
+      const dir = path.join(root.dir, d.name)
+      let names
+      try { names = (await fsp.readdir(dir)).filter((f) => f.endsWith('.json')) } catch { continue }
+      for (const name of names) {
+        const src = path.join(dir, name)
+        try {
+          const entry = JSON.parse(await fsp.readFile(src, 'utf8'))
+          const rel = String(entry.path || '')
+          if (!inRange(rel)) continue
+          const nextRel = remap(rel)
+          const newKey = root.keyOf(nextRel)
+          const dstDir = path.join(root.dir, newKey)
+          const dst = path.join(dstDir, name)
+          // historyFile() 按 <16位key>/<文件名> 定位，id 必须一起改，
+          // 否则恢复/读取历史版本会指向已被清空的旧目录。
+          entry.path = nextRel
+          entry.id = `${newKey}/${name}`
+          await fsp.mkdir(dstDir, { recursive: true })
+          try { await fsp.writeFile(dst, JSON.stringify(entry), { encoding: 'utf8', flag: 'wx' }) }
+          catch (e) { if (e.code !== 'EEXIST') throw e }
+          await fsp.unlink(src)
+        } catch (e) { console.warn('[sync] 历史快照迁移跳过：', e?.message || e) }
+      }
+      try { await fsp.rmdir(dir) } catch { /* 非空或已被清理，不影响结果 */ }
+    }
+  }
+}
+
 app.patch('/api/file', async (req, res) => {
   try {
     const from = safeResolve(String(req.body?.path || ''))
@@ -1475,7 +1544,9 @@ app.patch('/api/file', async (req, res) => {
     }
     await fsp.mkdir(path.dirname(to), { recursive: true })
     await fsp.rename(from, to)
-    versions.delete(relOf(from))
+    await migrateVcsOnRename(relOf(from), relOf(to)).catch((e) => {
+      console.warn('[sync] 重命名历史迁移失败：', e?.message || e)
+    })
     broadcast({ type: 'tree' })
     res.json({ ok: true, path: relOf(to) })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
@@ -2169,13 +2240,16 @@ async function convergeAssets(selfId, online) {
   ])]
   out.scanned = paths.length
 
-  const conflict = (rel, L, P, deviceName) => {
+  const conflict = (rel, L, P, deviceName, deviceId) => {
     out.conflicts.push({
       path: rel,
       localHash: L?.hash || '', peerHash: P?.hash || '',
       localSize: Number(L?.size || 0), localMtime: Number(L?.mtime || 0),
       peerSize: Number(P?.size || 0), peerMtime: Number(P?.mtime || 0),
       deviceName: String(deviceName || '另一台设备'), at: now(),
+      // 三台及以上设备时，用户选「用对端版本」必须取这台设备上传的字节，
+      // 不能靠遍历 peerAssets 拿第一个匹配项（会串台）。
+      deviceId: String(deviceId || ''),
     })
   }
 
@@ -2193,7 +2267,7 @@ async function convergeAssets(selfId, online) {
             p.assets?.delete(rel)
           }
           out.deleted++
-        } else conflict(rel, null, P, P.deviceName)
+        } else conflict(rel, null, P, P.deviceName, P.deviceId)
         continue
       }
       if (pGrave && L) {
@@ -2202,7 +2276,7 @@ async function convergeAssets(selfId, online) {
           // would, so the folder disappears and old snapshots keep the bytes.
           await retireAsset(rel, String(pGrave.deviceId || ''))
           out.deleted++
-        } else conflict(rel, L, null, pGrave.deviceName)
+        } else conflict(rel, L, null, pGrave.deviceName, pGrave.deviceId)
         continue
       }
       if (lGrave && !P) { out.unchanged++; continue }
@@ -2210,7 +2284,7 @@ async function convergeAssets(selfId, online) {
 
       if (L && P) {
         if (L.hash === P.hash) { out.unchanged++; continue }
-        conflict(rel, L, P, P.deviceName)
+        conflict(rel, L, P, P.deviceName, P.deviceId)
         continue
       }
       if (L && !P) {
@@ -2245,6 +2319,9 @@ async function convergeAssets(selfId, online) {
 
 async function convergeVault(selfId) {
   const online = onlinePeerIds()
+  // 快照池里"非自己"的对端数量，与是否此刻在线无关。用于让 UI 区分
+  // 「从没连过」和「快照在、只是 WS 暂断/服务刚重启」，避免一律报未连接。
+  const peerSeen = [...peerCloud.values()].filter((p) => p.deviceId !== selfId).length
   const local = await localInventory()
   const peer = peerInventory(selfId, online)
   const paths = [...new Set([...local.keys(), ...peer.keys()])]
@@ -2258,7 +2335,7 @@ async function convergeVault(selfId) {
   if (!online.size) {
     return {
       report: { ...report, scanned: local.size, unchanged: local.size },
-      conflicts: [], peerCount: 0, assetConflicts: [],
+      conflicts: [], peerCount: 0, peerSeen, assetConflicts: [],
     }
   }
   for (const rel of paths) {
@@ -2349,6 +2426,7 @@ async function convergeVault(selfId) {
     report, conflicts,
     assetConflicts: assetReport.conflicts,
     peerCount: [...peerCloud.values()].filter((p) => p.deviceId !== selfId && online.has(p.deviceId)).length,
+    peerSeen,
   }
 }
 
@@ -2411,10 +2489,17 @@ app.post('/api/versions/resolve', async (req, res) => {
         }
         if (choice === 'peer') {
           let buf = null
-          for (const [id, map] of peerAssets.entries()) {
-            if (id === selfId) continue
-            const e = map.get(rel)
-            if (e) { buf = e.buf; break }
+          const wanted = String(it?.deviceId || '')
+          if (wanted && wanted !== selfId) {
+            // 冲突里带了设备 id：只取该设备上传的字节，避免多设备串台。
+            buf = peerAssets.get(wanted)?.get(rel)?.buf || null
+          } else {
+            // 旧客户端/手机收敛路径不带 id：保持原来的遍历行为。
+            for (const [id, map] of peerAssets.entries()) {
+              if (id === selfId) continue
+              const e = map.get(rel)
+              if (e) { buf = e.buf; break }
+            }
           }
           if (!buf) throw new Error('对端附件内容不可用')
           await fsp.mkdir(path.dirname(abs), { recursive: true })

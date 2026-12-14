@@ -229,6 +229,8 @@ export interface FetchReport {
   errors: string[]
   changedPaths: string[]
   peerCount: number
+  /** 快照池里非自己的对端数（不要求此刻在线）；用于区分"暂离线"与"从没连过"。 */
+  peerSeen?: number
   /** Binary attachments that need a simple "keep local / use peer" choice. */
   assetConflicts: AssetConflict[]
   assetCopied: number
@@ -266,7 +268,7 @@ export async function fetchUpdates(opts: RunOptions = {}): Promise<FetchReport> 
   return {
     scanned: r.scanned, unchanged: r.unchanged, copied: r.copied, deleted: r.deleted,
     updated: conflicts.length, failed: r.errors?.length || 0, errors: r.errors || [],
-    changedPaths: r.changedPaths || [], peerCount: res.peerCount,
+    changedPaths: r.changedPaths || [], peerCount: res.peerCount, peerSeen: res.peerSeen,
     assetConflicts, assetCopied: Number((r as any).assetCopied || 0),
     assetDeleted: Number((r as any).assetDeleted || 0),
   }

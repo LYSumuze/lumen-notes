@@ -56,7 +56,9 @@ interface DiffSides {
  * per line). Show one full-width row per line, with the two versions stacked
  * and clearly labelled only where they differ.
  */
-function UnifiedDiff({ sides, neutral, showAll }: { sides: DiffSides; neutral: boolean; showAll: boolean }) {
+function UnifiedDiff({ sides, neutral, showAll, leftTag, rightTag }: {
+  sides: DiffSides; neutral: boolean; showAll: boolean; leftTag: string; rightTag: string
+}) {
   const rows = sides.left.map((l, i) => ({ l, r: sides.right[i], i }))
   const near = new Set<number>()
   if (!neutral) {
@@ -77,8 +79,8 @@ function UnifiedDiff({ sides, neutral, showAll }: { sides: DiffSides; neutral: b
             <div className="m-diff-num">{l.line ?? r.line ?? ''}</div>
             {changed ? (
               <div className="m-diff-stack">
-                <div className="m-diff-side"><b>本端</b><span>{l.empty ? '（空行）' : (l.text || ' ')}</span></div>
-                <div className="m-diff-side cloud"><b>云端</b><span>{r.empty ? '（空行）' : (r.text || ' ')}</span></div>
+                <div className="m-diff-side"><b>{leftTag}</b><span>{l.empty ? '（空行）' : (l.text || ' ')}</span></div>
+                <div className="m-diff-side cloud"><b>{rightTag}</b><span>{r.empty ? '（空行）' : (r.text || ' ')}</span></div>
               </div>
             ) : (
               <div className="m-diff-side plain"><span>{l.text || ' '}</span></div>
@@ -160,12 +162,19 @@ export function HistoryPanel(props: Props) {
   const entries: TimelineEntry[] = useMemo(() => state ? timeline(state) : [], [state])
   const picked = entries.find((v) => v.id === selected) || entries[0]
   const active = conflicts.find((c) => c.path === activePath) || null
+  const cloudHead = state?.cloud?.versions?.[0]
 
   // One side-by-side comparison, not three separate diff views.
+  // 「两端」在本应用里指「本设备的本地仓库 + 本设备的云仓库」，不是手机与电脑。
+  // 所有标题和标签都必须写明对比双方，避免被误读成"手机和电脑不一致"。
   const leftContent = active ? active.localContent : (picked?.content ?? '')
   const rightContent = active ? active.peerContent : latestContent(state?.cloud)
-  const leftTitle = active ? '本地版本 · 本设备' : (picked ? `选中版本 · ${stamp(picked.at)}` : '本地版本')
-  const rightTitle = active ? `云端版本 · ${active.deviceName || '对端'}` : '云端最新版本'
+  const leftTitle = active ? '本端笔记（当前设备）' : (picked ? `所选版本 · ${stamp(picked.at)}` : '本地版本')
+  const rightTitle = active
+    ? `对端版本 · ${active.deviceName || '另一台设备'}`
+    : cloudHead ? `本设备云仓库最新 · ${stamp(cloudHead.at)}` : '本设备云仓库（还没有版本）'
+  const leftTag = active ? '本端' : '所选版本'
+  const rightTag = active ? '对端' : '云仓库'
   const leftDeleted = !!active?.localDeleted
   const rightDeleted = !!active?.peerDeleted
   // A deleted-vs-content conflict is a difference of EXISTENCE, not of lines.
@@ -181,6 +190,12 @@ export function HistoryPanel(props: Props) {
     () => sideBySide(leftContent, neutral ? leftContent : rightContent),
     [leftContent, rightContent, neutral],
   )
+  /** 一句话讲清这个分屏到底在比什么，避免把历史快照误读成当前同步状态。 */
+  const compareNote = active
+    ? '这里对比的是两台设备各自的内容（待处理冲突），请选一个作为共同版本。'
+    : neutral
+      ? '本设备云仓库还没有版本。下方显示所选版本原文；点顶栏「同步」发布后才有对比对象。'
+      : '这里对比的是「所选历史版本」和「本设备云仓库最新版本」——两个不同时间点的快照，有差异是正常的，不代表手机和电脑没同步。'
 
   // Long notes: jump straight to the first changed line.
   useEffect(() => {
@@ -200,7 +215,7 @@ export function HistoryPanel(props: Props) {
     finally { setBusy(false) }
   }
 
-  /** 唯一写回路径：服务端落盘 + 两端版本 + 基线 + 广播，然后刷新编辑器。 */
+  /** 唯一写回路径：落盘 + 两端版本 + 基线 + 广播，然后刷新编辑器。 */
   const resolve = (item: ResolveItem, content: string, label: string) => run(async () => {
     // 选版本会写回 .md 并刷新编辑器；编辑器里有未保存草稿时先让用户决定，
     // 不能等刷新完再被 Ctrl+S 把草稿写回去，看起来像「恢复失败」。
@@ -212,7 +227,7 @@ export function HistoryPanel(props: Props) {
     if (item.choice !== 'delete') await onApply(content, activePath)
     else await onApply('', activePath)
     setSelected('')
-    setNotice(`${label}，已记为两端新的共同版本`)
+    setNotice(`${label}，已写回笔记并记为本设备两个仓库的新共同版本`)
     await reload()
   })
 
@@ -229,7 +244,7 @@ export function HistoryPanel(props: Props) {
     setAssetBusy(c.path)
     setError('')
     try {
-      const r = await resolveAssetVersions({ selfId, assets: [{ path: c.path, choice }] })
+      const r = await resolveAssetVersions({ selfId, assets: [{ path: c.path, choice, deviceId: c.deviceId }] })
       const first = r.results[0]
       if (!first?.ok) throw new Error(first?.error || '写入失败')
       const next = assetConflicts.filter((x) => x.path !== c.path)
@@ -339,19 +354,30 @@ export function HistoryPanel(props: Props) {
 
         <div className="history-body">
           <div className="history-list vcs-list">
-            <div className="history-cap">当前笔记 · 最近 15 条</div>
+            <div className="history-cap">
+              {active ? '当前笔记 · 先处理上方冲突，再选历史版本' : '当前笔记 · 最近 15 条（点选版本与云仓库对比）'}
+            </div>
             {loading && <div className="empty-hint">读取中…</div>}
             {!loading && !entries.length && <div className="empty-hint">还没有版本记录。<br />保存笔记后会自动生成。</div>}
             {entries.map((v, idx) => (
               <button
                 key={`${v.source}-${v.id}`}
                 className={`history-row vcs-row ${v.id === picked?.id ? 'active' : ''}`}
-                onClick={() => { setSelected(v.id); setNotice('') }}
+                disabled={!!active}
+                title={active ? '请先处理待处理冲突，再选择历史版本' : '点选后用这条版本与本设备云仓库最新版本对比'}
+                onClick={() => { if (active) return; setSelected(v.id); setNotice('') }}
               >
                 <span className="history-time">{stamp(v.at)}</span>
                 <span className="history-meta">
-                  <em className={`tag ${v.merged ? 'merged' : v.source === 'cloud' ? 'cloud' : 'local'}`}>
-                    {v.deleted ? '已删除' : v.merged ? '两端一致' : v.source === 'cloud' ? '同步到云' : '本端保存'}
+                  <em
+                    className={`tag ${v.merged ? 'merged' : v.source === 'cloud' ? 'cloud' : 'local'}`}
+                    title={v.merged
+                      ? '这条版本在本设备的「本地仓库」和「云仓库」里各存了一份、内容相同；不代表手机和电脑当前内容一致。'
+                      : v.source === 'cloud'
+                        ? '这条版本是本设备点「同步」时发布到云仓库的记录。'
+                        : '这条版本是本设备点「保存」时写入本地仓库的记录。'}
+                  >
+                    {v.deleted ? '已删除' : v.merged ? '本地=云仓库' : v.source === 'cloud' ? '仅云仓库' : '仅本地'}
                   </em>
                   {idx === 0 && <em className="tag server">最新</em>}
                 </span>
@@ -361,6 +387,10 @@ export function HistoryPanel(props: Props) {
           </div>
 
           <div className="history-preview">
+            <div className={`compare-note ${active ? 'conflict' : ''}`}>
+              <Icon name={active ? 'alert' : 'history'} size={13} />
+              <span>{compareNote}</span>
+            </div>
             {phone && !deletedSide && (
               <div className="m-diff-tools">
                 <span>{neutral ? '云仓库还没有版本' : `差异 ${sides.changes} 行`}</span>
@@ -405,7 +435,7 @@ export function HistoryPanel(props: Props) {
                     <div className="deleted-note">云仓库还没有版本。点顶栏「同步」把当前内容发布到这里。</div>
                   )}
                   {phone ? (
-                    <UnifiedDiff sides={sides} neutral={neutral} showAll={showAll} />
+                    <UnifiedDiff sides={sides} neutral={neutral} showAll={showAll} leftTag={leftTag} rightTag={rightTag} />
                   ) : (
                     <>
                       {sides.left.map((l, i) => {
@@ -446,15 +476,16 @@ export function HistoryPanel(props: Props) {
                 </>
               ) : (
                 <>
-                  <span className="diff-counts">{neutral ? '云仓库还没有版本' : `本地与云端${sides.changes ? `相差 ${sides.changes} 行` : '一致'}`}</span>
+                  <span className="diff-counts">{neutral ? '云仓库还没有版本' : `所选版本与云仓库${sides.changes ? `相差 ${sides.changes} 行` : '内容相同'}`}</span>
                   <button
                     className="btn btn-primary"
                     disabled={busy || !picked || !!picked.deleted}
+                    title={`用这条历史版本覆盖当前笔记，并同步到本设备云仓库${active ? '' : '和对端'}`}
                     onClick={() => void resolve(
                       { path: activePath, choice: 'local', content: picked?.content ?? '', restore: true },
-                      picked?.content ?? '', '保存并更新',
+                      picked?.content ?? '', '已恢复所选版本',
                     )}
-                  >保存并更新</button>
+                  >恢复这条版本</button>
                 </>
               )}
             </div>

@@ -30,6 +30,8 @@ export interface AssetConflict {
   peerSize: number
   peerMtime: number
   deviceName: string
+  /** 该附件冲突来自哪台设备；选「用对端版本」时据此精确取字节。 */
+  deviceId?: string
   at: number
 }
 

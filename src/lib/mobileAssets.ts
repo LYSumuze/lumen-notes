@@ -10,6 +10,28 @@ import { bridge } from '../native/platform'
 const MAX_CACHE = 18
 const cache = new Map<string, string>()
 const pending = new Map<string, Promise<string | null>>()
+/** 每次 invalidate 递增；在途读取任务据此判断自己读的是不是过期字节。 */
+let generation = 0
+
+/**
+ * 同名附件被覆盖后必须调用，否则缓存的旧 blob URL 会一直显示旧图
+ * （key 只有路径，同名覆盖后不会自动刷新，只有重启或超过 18 张淘汰才变）。
+ * 不传 path 则清空全部缓存。
+ */
+export function invalidateMobileAsset(path?: string) {
+  generation++
+  const revoke = (url: string) => { try { URL.revokeObjectURL(url) } catch { /* already gone */ } }
+  if (!path) {
+    for (const url of cache.values()) revoke(url)
+    cache.clear()
+    pending.clear()
+    return
+  }
+  const key = String(path)
+  const stale = cache.get(key)
+  if (stale) { cache.delete(key); revoke(stale) }
+  pending.delete(key)
+}
 
 const EXT_TYPE: Record<string, string> = {
   png: 'image/png',
@@ -58,7 +80,7 @@ function remember(key: string, url: string) {
 }
 
 /** Resolve a vault-relative attachment path to a blob URL, or null. */
-export async function mobileAssetUrl(path: string): Promise<string | null> {
+export async function mobileAssetUrl(path: string, retry = 0): Promise<string | null> {
   if (!hasMobileAssetFs()) return null
   const key = String(path || '')
   if (!key) return null
@@ -67,12 +89,20 @@ export async function mobileAssetUrl(path: string): Promise<string | null> {
   const inflight = pending.get(key)
   if (inflight) return inflight
 
+  const gen = generation
   const task = (async () => {
     for (const candidate of candidates(key)) {
       try {
         const buf = await bridge.vaultFs!.readBinary!(candidate)
         if (!buf || !buf.byteLength) continue
         const url = URL.createObjectURL(new Blob([buf], { type: mimeOf(buf, candidate) }))
+        if (gen !== generation) {
+          // 读取期间该附件被覆盖：丢弃旧字节，清掉在途登记后重新读一次。
+          // 必须清 pending，否则递归会命中自己造成循环等待。
+          try { URL.revokeObjectURL(url) } catch { /* already gone */ }
+          pending.delete(key)
+          return retry < 2 ? mobileAssetUrl(key, retry + 1) : null
+        }
         remember(key, url)
         return url
       } catch { /* try the encoded form */ }

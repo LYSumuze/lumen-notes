@@ -11,6 +11,7 @@
  * one; resolveVersions() is the ONLY path that writes a .md back.
  */
 import { api, clientId } from './sync'
+import { fnv1a } from './hash'
 import { db } from './db'
 import {
   hasMobileVault, commitLocal as writeMobileVersion,
@@ -50,7 +51,7 @@ function overlay(state: VersionState, queued: QueuedVersion[]): VersionState {
     const bucket = q.source === SOURCE_CLOUD ? next.cloud : next.local
     if (bucket.versions.some((v) => v.id === q.id)) continue
     const version: VersionRecord = {
-      id: q.id, at: q.at, hash: '', content: q.content,
+      id: q.id, at: q.at, hash: fnv1a(q.content), content: q.content,
       message: q.message, reason: q.reason, source: q.source,
     }
     next = {
@@ -211,7 +212,7 @@ export async function saveAssetConflicts(list: AssetConflict[]): Promise<void> {
 /** The only write-back path for an attachment conflict. */
 export async function resolveAssetVersions(input: {
   selfId: string
-  assets: { path: string; choice: 'local' | 'peer' | 'delete' }[]
+  assets: { path: string; choice: 'local' | 'peer' | 'delete'; deviceId?: string }[]
 }): Promise<{ results: { path: string; ok: boolean; error?: string }[] }> {
   if (hasMobileVault()) {
     const res = await resolveMobileAssets(input.selfId, input.assets)
