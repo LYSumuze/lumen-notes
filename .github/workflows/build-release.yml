@@ -49,7 +49,8 @@ jobs:
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
       - name: 构建安装包
-        run: npm run dist:win
+        # 显式关闭 electron-builder 在 CI 下的隐式发布，Release 统一由 release 任务处理。
+        run: npm run build && npx --no-install electron-builder --win --x64 --publish never
       - name: 校验产物
         shell: bash
         run: |
@@ -80,7 +81,7 @@ jobs:
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
       - name: 构建安装包
-        run: npm run dist:mac
+        run: npm run build && npx --no-install electron-builder --mac --arm64 --config electron-builder.mac.yml --publish never
       - name: 校验产物
         shell: bash
         run: |
@@ -114,7 +115,7 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: 构建安装包
         # 直接走 electron-builder，绕开 build-linux-all.sh 里针对本机 PATH 的自愈逻辑。
-        run: npx --no-install electron-builder --linux --x64 --config electron-builder.linux-all.yml
+        run: npx --no-install electron-builder --linux --x64 --config electron-builder.linux-all.yml --publish never
       - name: 校验产物
         run: |
           set -euo pipefail
