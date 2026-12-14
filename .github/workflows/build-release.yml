@@ -1,0 +1,272 @@
+name: 全平台构建与发布
+
+run-name: >-
+  ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && format('发布 {0}', github.ref_name) || '全平台构建' }}
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore:
+      - '**.md'
+      - LICENSE
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布到的 Release tag（如 v0.1.1）；留空则只构建、不发布'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: '标记为预发布'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+  # tag push 用 tag 名；手动触发用输入框；main push 为空（只产出 Actions 工件）。
+  RELEASE_TAG: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || (github.event_name == 'workflow_dispatch' && inputs.tag) || '' }}
+
+concurrency:
+  group: lumen-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (NSIS x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: 构建安装包
+        run: npm run dist:win
+      - name: 校验产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-win-v5/*.exe
+          test -n "$(find release-win-v5 -maxdepth 1 -name '*.exe' -size +10M -print -quit)"
+      - name: 上传工件
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: package-windows
+          path: release-win-v5/*.exe
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  macos:
+    name: macOS (arm64 DMG)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: 构建安装包
+        run: npm run dist:mac
+      - name: 校验产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-mac/*.dmg
+          test -n "$(find release-mac -maxdepth 1 -name '*.dmg' -size +10M -print -quit)"
+      - name: 上传工件
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: package-macos
+          path: release-mac/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  linux:
+    name: Linux (AppImage / deb / rpm x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: 安装 rpm 构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rpm
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: 构建安装包
+        # 直接走 electron-builder，绕开 build-linux-all.sh 里针对本机 PATH 的自愈逻辑。
+        run: npx --no-install electron-builder --linux --x64 --config electron-builder.linux-all.yml
+      - name: 校验产物
+        run: |
+          set -euo pipefail
+          ls -lh release-linux/*.AppImage release-linux/*.deb release-linux/*.rpm
+          for f in release-linux/*.AppImage release-linux/*.deb release-linux/*.rpm; do
+            test -s "$f"
+          done
+      - name: 上传工件
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: package-linux
+          path: |
+            release-linux/*.AppImage
+            release-linux/*.deb
+            release-linux/*.rpm
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  android:
+    name: Android (APK)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: 准备 Android SDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+      - name: 使用官方 Gradle 下载源
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('android/gradle/wrapper/gradle-wrapper.properties')
+          line = 'distributionUrl=https' + chr(92) + '://services.gradle.org/distributions/gradle-8.11.1-all.zip'
+          out = []
+          for x in p.read_text().splitlines():
+              out.append(line if x.startswith('distributionUrl=') else x)
+          p.write_text('\n'.join(out) + '\n')
+          PY
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: 构建 APK
+        run: |
+          set -euo pipefail
+          node scripts/build-android.cjs
+          APK="$(find release-android-v1 -maxdepth 1 -name '*-debug.apk' -print -quit)"
+          test -n "$APK"
+          mv "$APK" release-android-v1/LumenNotes-0.1.0-android.apk
+      - name: 校验产物
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          AAPT="$(ls "$SDK_ROOT"/build-tools/*/aapt | tail -1)"
+          "$AAPT" dump badging release-android-v1/LumenNotes-0.1.0-android.apk > apk-badging.txt
+          sed -n '1,3p' apk-badging.txt
+          ls -lh release-android-v1/*.apk
+      - name: 上传工件
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: package-android
+          path: release-android-v1/*.apk
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  release:
+    name: 发布 Release
+    needs: [windows, macos, linux, android]
+    if: >-
+      ${{
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+      }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 下载四端工件
+        uses: actions/download-artifact@v8.0.2
+        with:
+          path: artifacts
+      - name: 生成 Release 说明与校验和
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          SHORT="$(git rev-parse --short HEAD)"
+          {
+            echo "Lumen Notes ${PKG_VERSION} —— Windows / macOS / Linux / Android 安装包"
+            echo
+            echo "由 GitHub Actions 从源码 \`${SHORT}\` 自动构建，四端使用同一次提交。"
+            echo
+            echo "## 安装包"
+            echo
+            echo "| 平台 | 文件 |"
+            echo "| --- | --- |"
+            echo "| Windows x64 | \`LumenNotes-${PKG_VERSION}-setup.exe\` |"
+            echo "| macOS arm64（Apple 芯片） | \`LumenNotes-${PKG_VERSION}-arm64.dmg\` |"
+            echo "| Linux x64 | \`LumenNotes-${PKG_VERSION}-linux-x64.AppImage\` / \`.deb\` / \`.rpm\` |"
+            echo "| Android | \`LumenNotes-0.1.0-android.apk\` |"
+            echo
+            echo "## 校验和"
+            echo
+            echo '```text'
+          } > release-body.md
+          (cd artifacts && find . -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.apk' \) -print0 | sort -z | xargs -0 sha256sum) > SHA256SUMS.txt
+          cat SHA256SUMS.txt >> release-body.md
+          {
+            echo '```'
+            echo
+            echo "## 安装提示"
+            echo
+            echo "- **macOS**：未签名，首次打开若提示「无法验证开发者」，右键应用 → 打开，或执行 \`xattr -cr '/Applications/Lumen Notes.app'\`；本包仅 arm64，Intel Mac 无法运行。"
+            echo "- **Linux**：deb 用 \`sudo apt install ./LumenNotes-${PKG_VERSION}-linux-amd64.deb\`；rpm 用 \`sudo dnf install ./LumenNotes-${PKG_VERSION}-linux-x86_64.rpm\`；AppImage 先 \`chmod +x\` 再运行。"
+            echo "- **Windows**：未签名，SmartScreen 提示时点「更多信息 → 仍要运行」。"
+            echo "- **Android**：允许安装未知来源应用；升级安装不会清除仓库数据。"
+            echo
+            echo "## 最近提交"
+            echo
+            git log -10 --pretty=format:'- %s (%h)'
+            echo
+          } >> release-body.md
+      - name: 创建或更新 Release
+        uses: softprops/action-gh-release@v3.0.6
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Lumen Notes ${{ env.RELEASE_TAG }}
+          body_path: release-body.md
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ contains(github.ref_name, '-') || inputs.prerelease }}
+          make_latest: ${{ !(contains(github.ref_name, '-') || inputs.prerelease) }}
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/package-windows/*.exe
+            artifacts/package-macos/*.dmg
+            artifacts/package-linux/*.AppImage
+            artifacts/package-linux/*.deb
+            artifacts/package-linux/*.rpm
+            artifacts/package-android/*.apk
+            SHA256SUMS.txt

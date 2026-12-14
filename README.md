@@ -68,6 +68,16 @@ node scripts/build-android.cjs
 
 > 注意：任何前端资源改动都必须同步提升 `public/sw.js` 的缓存版本，并保证 `dist/sw.js` 与之一致。
 
+## 云构建（GitHub Actions）
+
+`.github/workflows/build-release.yml` 会在 GitHub 的原生 runner 上并行构建 Windows（NSIS x64）、macOS（arm64 DMG）、Linux（AppImage / deb / rpm x64）和 Android（APK），四端产物都来自同一次提交。
+
+- 推送到 `main`：只构建，产物作为 Actions 工件保留 30 天，不发布 Release。
+- 推送 `v*` 标签（例如 `git tag v0.1.1 && git push origin v0.1.1`）：构建后自动创建或更新同名 Release，上传四端安装包和 `SHA256SUMS.txt`。
+- 手动触发：Actions →「全平台构建与发布」→ Run workflow；填 `tag` 就发布到该 Release，留空则只构建；可勾选「预发布」。
+
+发布使用仓库内置的 `GITHUB_TOKEN`，不需要个人访问令牌。对已有 tag（如 `v0.1.0`）重新运行会覆盖同名 Release 资产，便于修复后重发。GitHub Actions 的工件和 Release 保持原始文件名，下载后可直接安装。
+
 ## 数据存储
 
 - 应用配置与日志写在系统用户数据目录，不写安装目录；可用 `LUMEN_CONFIG_FILE`、`LUMEN_DIST`、`DEFAULT_VAULT`、`INSTALL_DIR`、`LOG_DIR` 覆盖。
