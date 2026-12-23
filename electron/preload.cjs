@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld('lumenDesktop', {
   deviceName: DEVICE_NAME,
   getVault: () => ipcRenderer.invoke('get-vault'),
   getOrigin: () => ipcRenderer.invoke('get-origin'),
+  /** 同步生效主题给主进程，供下次启动匹配原生窗口底色。 */
+  syncTheme: (theme) => ipcRenderer.invoke('sync-ui-theme', theme),
   chooseVault: () => ipcRenderer.invoke('choose-vault'),
   listVaults: () => ipcRenderer.invoke('list-vaults'),
   selectVault: (p) => ipcRenderer.invoke('select-vault', p),

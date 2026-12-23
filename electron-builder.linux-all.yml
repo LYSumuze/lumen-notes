@@ -1,4 +1,4 @@
-# Lumen Notes 0.1.0 - Linux 全格式打包配置 (AppImage + deb + rpm)
+# Lumen Notes 0.2.0 - Linux 全格式打包配置 (AppImage + deb + rpm)
 #
 # 配套脚本: ./build-linux-all.sh
 # 脚本会在运行时按本机工具情况改写 linux.target 并生成一份临时配置，

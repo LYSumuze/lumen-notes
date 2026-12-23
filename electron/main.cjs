@@ -140,6 +140,14 @@ function writeConfig(patch) {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2), 'utf8')
   return next
 }
+/**
+ * Native background painted before the renderer's first frame. It must match
+ * the renderer's first-paint theme, otherwise a light-theme user sees a dark
+ * flash on launch. The renderer syncs its effective theme here via IPC.
+ */
+function startupBackgroundColor() {
+  return readConfig().uiTheme === 'dark' ? '#1e1e1e' : '#ffffff'
+}
 
 /* ---------------------------------- known vaults ---------------------------------- */
 /** Folders the user explicitly chose. The empty startup default is never recorded. */
@@ -364,7 +372,7 @@ function hint(label, keys) {
 function showAbout() {
   return dialog.showMessageBox(win, {
     type: 'info', title: '关于 Lumen Notes',
-    message: `Lumen Notes · 桌面版 v${app.getVersion?.() || '0.1.0'}`,
+    message: `Lumen Notes · 桌面版 v${app.getVersion?.() || '0.2.0'}`,
     detail: `笔记文件夹：${vaultPath}\n历史版本：<文件夹>/.lumen-history/（固定保留最近 15 条）\n\n同步地址：${ORIGIN}（手机在同一 WiFi 下扫码连接）`,
   })
 }
@@ -561,7 +569,8 @@ async function createWindow() {
     ...bounds,
     minWidth: 940, minHeight: 580,
     title: 'Lumen Notes',
-    backgroundColor: '#1e1e20',
+    show: false,
+    backgroundColor: startupBackgroundColor(),
     icon: ICON,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -581,8 +590,6 @@ async function createWindow() {
       ]
     },
   })
-  if (s && s.maximized) win.maximize()
-
   win.webContents.setWindowOpenHandler(({ url }) => {
     let u
     try { u = new URL(url) } catch { return { action: 'deny' } }
@@ -620,7 +627,25 @@ async function createWindow() {
 
   // 窗口真正销毁时清空引用并重置就绪标志：之后点托盘会经 showWindow()
   // 重建窗口，而不是对已销毁对象调用 isVisible()/show()（那一度让主进程崩溃）。
-  win.on('closed', () => { win = null; pageReady = false })
+  let revealTimer = null
+  win.on('closed', () => {
+    if (revealTimer) clearTimeout(revealTimer)
+    win = null; pageReady = false
+  })
+
+  // 窗口只在页面首帧绘制完成后显示，避免先露出原生底色造成启动瞬间闪黑/闪白。
+  // 必须在 loadURL 之前注册：本地服务加载极快时 ready-to-show 可能在 await 期间触发。
+  const revealWindow = () => {
+    if (revealTimer) { clearTimeout(revealTimer); revealTimer = null }
+    if (!win || win.isDestroyed() || win.isVisible()) return
+    if (s && s.maximized) win.maximize()
+    win.show()
+    // 部分平台会忽略 show() 之前的 maximize()，显示后再兜一次。
+    if (s && s.maximized && !win.isMaximized()) win.maximize()
+  }
+  win.once('ready-to-show', revealWindow)
+  // 兜底：个别平台/显卡环境下 ready-to-show 可能不触发，不能让窗口永远不可见。
+  revealTimer = setTimeout(revealWindow, 1500)
 
   // 必须在 loadURL 之前注册：本地服务器加载极快时，did-finish-load 会在
   // await 期间就触发，事后注册的监听器永远不会执行，pageReady 停在 false，
@@ -716,6 +741,11 @@ if (!app.requestSingleInstanceLock()) {
 
   ipcMain.handle('get-vault', () => vaultPath)
   ipcMain.handle('get-origin', () => ORIGIN)
+  /** 渲染层主题变化时同步给主进程，供下次启动设置与页面一致的原生底色。 */
+  ipcMain.handle('sync-ui-theme', (_event, theme) => {
+    if (theme !== 'light' && theme !== 'dark') return
+    if (readConfig().uiTheme !== theme) writeConfig({ uiTheme: theme })
+  })
   ipcMain.handle('choose-vault', async () => chooseVault(win))
   /** Welcome's vault list: only folders the user has actually used. */
   ipcMain.handle('list-vaults', () => listVaults())

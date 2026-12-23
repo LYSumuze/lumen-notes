@@ -110,7 +110,8 @@ if (!fs.existsSync(built)) {
 }
 const outDir = path.join(ROOT, 'release-android-v1')
 fs.mkdirSync(outDir, { recursive: true })
-const out = path.join(outDir, 'LumenNotes-0.1.0-android-debug.apk')
+const pkg = require(path.join(ROOT, 'package.json'))
+const out = path.join(outDir, `LumenNotes-${pkg.version}-android-debug.apk`)
 fs.copyFileSync(built, out)
 const bytes = fs.statSync(out).size
 const sha = require('node:crypto').createHash('sha256').update(fs.readFileSync(out)).digest('hex')

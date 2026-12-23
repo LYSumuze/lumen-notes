@@ -55,7 +55,7 @@ jobs:
             echo "- Windows x64：\`LumenNotes-${PKG_VERSION}-setup.exe\`"
             echo "- macOS arm64（Apple 芯片）：\`LumenNotes-${PKG_VERSION}-arm64.dmg\`"
             echo "- Linux x64：\`LumenNotes-${PKG_VERSION}-linux-amd64.deb\`、\`LumenNotes-${PKG_VERSION}-linux-x86_64.rpm\`、\`LumenNotes-${PKG_VERSION}-linux-x86_64.AppImage\`"
-            echo "- Android：\`LumenNotes-0.1.0-android.apk\`"
+            echo "- Android：\`LumenNotes-${PKG_VERSION}-android.apk\`"
             echo
             echo "每个安装包旁边都有同名 \`.sha256\` 文件，可用来校验下载内容。"
             echo
@@ -245,18 +245,20 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/build-android.cjs
+          PKG_VERSION="$(node -p "require('./package.json').version")"
           APK="$(find release-android-v1 -maxdepth 1 -name '*-debug.apk' -print -quit)"
           test -n "$APK"
-          mv "$APK" release-android-v1/LumenNotes-0.1.0-android.apk
+          mv "$APK" "release-android-v1/LumenNotes-${PKG_VERSION}-android.apk"
       - name: 校验并生成 SHA256
         shell: bash
         run: |
           set -euo pipefail
+          PKG_VERSION="$(node -p "require('./package.json').version")"
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           AAPT="$(ls "$SDK_ROOT"/build-tools/*/aapt | tail -1)"
-          "$AAPT" dump badging release-android-v1/LumenNotes-0.1.0-android.apk > apk-badging.txt
+          FILE="release-android-v1/LumenNotes-${PKG_VERSION}-android.apk"
+          "$AAPT" dump badging "$FILE" > apk-badging.txt
           sed -n '1,3p' apk-badging.txt
-          FILE=release-android-v1/LumenNotes-0.1.0-android.apk
           ls -lh "$FILE"
           node -e "const c=require('crypto'),fs=require('fs'),p=process.argv[1];fs.writeFileSync(p+'.sha256',c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+require('path').basename(p)+'\n')" "$FILE"
           cat "$FILE.sha256"

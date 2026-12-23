@@ -74,6 +74,8 @@ export interface NativeFileBridge {
   revealPath?: (p: string) => Promise<unknown>
   /** Open an external link in the system browser (http(s) / mailto). */
   openExternal?: (url: string) => Promise<unknown>
+  /** 桌面端：把当前生效主题同步给主进程，避免下次启动原生底色闪黑。 */
+  syncTheme?: (theme: 'light' | 'dark') => Promise<unknown>
   /** Fresh install with no configured vault yet: Welcome starts on the picker step. */
   isFirstRun?: boolean
   /** Uninstall + keep personal data + reinstall: reopen the start page while
@@ -115,6 +117,7 @@ interface DesktopBridge {
   revealVault: () => Promise<unknown>
   revealPath: (p: string) => Promise<unknown>
   openExternal?: (url: string) => Promise<unknown>
+  syncTheme?: (theme: 'light' | 'dark') => Promise<unknown>
   onVaultChanged: (cb: (vault: string) => void) => () => void
   onCommand?: (cb: (id: string) => void) => () => void
   onOpenPath?: (cb: (path: string) => void) => () => void
@@ -197,6 +200,7 @@ function detect(): NativeFileBridge {
     revealVault: () => d.revealVault(),
     revealPath: (p) => d.revealPath?.(p) ?? Promise.resolve(),
     openExternal: (url) => d.openExternal?.(url) ?? openExternalUrl(url),
+    syncTheme: (t) => d.syncTheme?.(t) ?? Promise.resolve(),
     onCommand: d.onCommand,
     onOpenPath: d.onOpenPath,
     onAskClose: d.onAskClose,
@@ -254,3 +258,5 @@ export const revealPath = (p: string) =>
   typeof window === 'undefined' ? Promise.resolve() : (window.lumenDesktop?.revealPath?.(p) ?? Promise.resolve())
 /** Open an external http(s)/mailto link in the OS browser, never in-app. */
 export const openExternal = (url: string): Promise<unknown> => bridge.openExternal?.(url) ?? openExternalUrl(url)
+/** 桌面端：同步生效主题，供下次启动匹配原生窗口底色。 */
+export const syncTheme = (theme: 'light' | 'dark'): Promise<unknown> => bridge.syncTheme?.(theme) ?? Promise.resolve()

@@ -10,7 +10,7 @@ import { getPeerDeviceId } from '../lib/sync'
 
 // Injected by vite.config.ts from package.json (single source of truth).
 declare const __APP_VERSION__: string
-const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.0'
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.2.0'
 
 export type SettingsTab = 'sync' | 'storage' | 'editor' | 'toolbar' | 'shortcuts' | 'general' | 'about'
 

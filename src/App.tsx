@@ -30,7 +30,7 @@ import { mlog, logLines } from './lib/mlog'
 import { fnv1a } from './lib/hash'
 import { fsAccess, downloadFile } from './lib/fsAccess'
 import { invalidateMobileAsset } from './lib/mobileAssets'
-import { isDesktopApp, isNativeApp, chooseVault, acceptVault, bridge, isWebBrowser, deviceLabel, isFirstRun, showWelcomeOnLaunch, listVaults, selectVault, createVault, onAskClose, onAskQuit, onAskCloseWindow, resolveClose, resolveCloseWindow, osPlatform, hasSystemTray } from './native/platform'
+import { isDesktopApp, isNativeApp, chooseVault, acceptVault, bridge, isWebBrowser, deviceLabel, isFirstRun, showWelcomeOnLaunch, listVaults, selectVault, createVault, onAskClose, onAskQuit, onAskCloseWindow, resolveClose, resolveCloseWindow, osPlatform, hasSystemTray, syncTheme } from './native/platform'
 import { isAndroidNative, androidVaultConfigured, parsePairLink, LumenScan, readAndroidClipboard, setAndroidStatusBarStyle, androidVaultPath } from './native/androidBridge'
 import { MobileShell } from './mobile/MobileShell'
 import type { MobileSheet, MobileTab } from './mobile/MobileShell'
@@ -101,7 +101,7 @@ const BOOT_TREE_PATHS = MOBILE ? readTreeCache() : null
 const DEVICE_ID = clientId
 /** Injected by vite.config.ts from package.json (single source of truth). */
 declare const __APP_VERSION__: string
-const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.0'
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.2.0'
 
 function scopeValue(path: string, scope: SettingsValues['scope']) {
   if (scope === 'file') return path
@@ -1905,6 +1905,8 @@ export default function App() {
     const meta = document.querySelector('meta[name="theme-color"]')
     if (meta) meta.setAttribute('content', effectiveTheme === 'dark' ? '#1e1e1e' : '#ffffff')
     if (MOBILE) void setAndroidStatusBarStyle(effectiveTheme === 'dark')
+    // 桌面端记录生效主题，下次启动让原生窗口底色与首帧一致（不闪黑）。
+    void syncTheme(effectiveTheme)
   }, [effectiveTheme])
 
   useEffect(() => {

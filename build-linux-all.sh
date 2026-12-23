@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Lumen Notes 0.1.0 - Linux 全格式打包 (AppImage + deb + rpm, x64)
+# Lumen Notes 0.2.0 - Linux 全格式打包 (AppImage + deb + rpm, x64)
 #
 #   bash build-linux-all.sh                        # 默认三种格式
 #   LUMEN_SETUP_RPM=1 bash build-linux-all.sh     # 自动准备本地 rpm 工具链
@@ -10,7 +10,7 @@
 #   LUMEN_TARGETS="AppImage,deb" bash build-linux-all.sh
 #   额外参数会透传给 electron-builder，例如：-c.linux.compression=gz
 #
-# 产物: release-linux/LumenNotes-0.1.0-linux-*.{AppImage,deb,rpm}
+# 产物: release-linux/LumenNotes-0.2.0-linux-*.{AppImage,deb,rpm}
 # 配套配置: electron-builder.linux-all.yml（脚本运行时生成临时副本）
 #
 # 写入范围: 仅项目目录内的 node_modules/ dist/ release-linux/ .lumen-build/
@@ -231,11 +231,17 @@ if [ "${LUMEN_FORCE_INSTALL:-0}" != "1" ] && [ -f node_modules/.package-lock.jso
   NEED_INSTALL=0
 fi
 if [ "$NEED_INSTALL" -eq 1 ]; then
-  log 'npm ci（按 lockfile 精确安装，含 Electron Linux 二进制）…'
+  log 'npm ci（按 lockfile 精确安装）…'
   # --loglevel=error 压掉沙箱不支持 fchown 造成的大量 TAR_ENTRY_ERROR 警告
   npm ci --no-audit --no-fund --loglevel=error --registry="$REGISTRY"
 else
   log '依赖已完整，跳过 npm ci（LUMEN_FORCE_INSTALL=1 可强制重装）'
+fi
+# Electron 42 起取消 postinstall 自动下载二进制，而上方依赖完整性检查仍要求
+# dist/electron 与 path.txt；缺失时显式补下载（继承本脚本已设置的 ELECTRON_MIRROR）。
+if [ ! -f node_modules/electron/dist/electron ] || [ ! -f node_modules/electron/path.txt ]; then
+  log '补下载 Electron 二进制（install-electron）…'
+  node node_modules/electron/install.js
 fi
 
 # ------------------------------------------------------------- 7. 前端产物 ----

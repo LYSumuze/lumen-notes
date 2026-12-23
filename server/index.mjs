@@ -17,6 +17,7 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { execFile } from 'node:child_process'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import chokidar from 'chokidar'
@@ -24,6 +25,60 @@ import { WebSocketServer, WebSocket } from 'ws'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
+
+/* ------------------------------------------- atomic writes + reentrant locks */
+/**
+ * Reentrant, keyed async mutex. Read -> check -> history -> write sequences on
+ * a vault must be serialized: without this two saves (or 拉取 + 同步) can
+ * interleave and leave the .md, .lumen-history and .lumen-vcs out of sync.
+ * Reentrancy is tracked with AsyncLocalStorage so nested helpers never
+ * deadlock on themselves.
+ */
+const writeLocks = new Map()
+const lockContext = new AsyncLocalStorage()
+async function withLock(key, fn) {
+  const held = lockContext.getStore()
+  if (held?.has(key)) return fn()
+  const prev = writeLocks.get(key) || Promise.resolve()
+  let release
+  const current = new Promise((resolve) => { release = resolve })
+  writeLocks.set(key, current)
+  await prev
+  const next = new Set(held || [])
+  next.add(key)
+  try {
+    return await lockContext.run(next, fn)
+  } finally {
+    release()
+    if (writeLocks.get(key) === current) writeLocks.delete(key)
+  }
+}
+/** Serialize every vault write (and whole-vault converge) in this process. */
+const withVaultWrite = (fn) => withLock('vault:write', fn)
+
+/**
+ * Write to a unique temp file in the SAME directory, then rename over the
+ * target. Readers never observe a half-written .md / .json, and a crash
+ * mid-write leaves the previous version intact. Windows may refuse rename over
+ * a file held open by a viewer; copyFile + unlink is the narrow fallback there.
+ */
+async function atomicWrite(abs, data) {
+  const dir = path.dirname(abs)
+  await fsp.mkdir(dir, { recursive: true })
+  const tmp = path.join(dir, `.lumen-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`)
+  try {
+    await fsp.writeFile(tmp, data)
+    try { await fsp.rename(tmp, abs) }
+    catch (e) {
+      if (!['EEXIST', 'EPERM', 'EBUSY'].includes(e.code)) throw e
+      await fsp.copyFile(tmp, abs)
+      await fsp.unlink(tmp).catch(() => {})
+    }
+  } catch (e) {
+    await fsp.unlink(tmp).catch(() => {})
+    throw e
+  }
+}
 // The desktop shell passes writable, real paths. Standalone `npm start` keeps
 // the original source-tree behaviour for development.
 const DIST = process.env.LUMEN_DIST ? path.resolve(process.env.LUMEN_DIST) : path.join(ROOT, 'dist')
@@ -383,29 +438,31 @@ function historyFile(id) {
 }
 
 async function recordHistory(rel, content, version, reason, origin = '') {
-  const dir = await historyDirFor(rel)
-  const id = `${historyKey(rel)}/${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}.json`
-  const entry = {
-    id,
-    path: rel,
-    content: String(content ?? ''),
-    version: Number(version) || 1,
-    mtime: now(),
-    reason: String(reason || '保存前'),
-    origin: String(origin || ''),
-    source: 'server',
-    chars: String(content ?? '').length,
-  }
-  await fsp.writeFile(path.join(dir, path.basename(id)), JSON.stringify(entry), 'utf8')
-  // Keep only the last N versions (user setting, 1..10, default 5).
-  const limit = historyLimit()
-  const files = (await fsp.readdir(dir)).filter((f) => f.endsWith('.json')).sort()
-  if (files.length > limit) {
-    for (const f of files.slice(0, files.length - limit)) {
-      await fsp.unlink(path.join(dir, f)).catch(() => {})
+  return withVaultWrite(async () => {
+    const dir = await historyDirFor(rel)
+    const id = `${historyKey(rel)}/${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}.json`
+    const entry = {
+      id,
+      path: rel,
+      content: String(content ?? ''),
+      version: Number(version) || 1,
+      mtime: now(),
+      reason: String(reason || '保存前'),
+      origin: String(origin || ''),
+      source: 'server',
+      chars: String(content ?? '').length,
     }
-  }
-  return entry
+    await atomicWrite(path.join(dir, path.basename(id)), JSON.stringify(entry))
+    // Keep only the last N versions (user setting, 1..10, default 5).
+    const limit = historyLimit()
+    const files = (await fsp.readdir(dir)).filter((f) => f.endsWith('.json')).sort()
+    if (files.length > limit) {
+      for (const f of files.slice(0, files.length - limit)) {
+        await fsp.unlink(path.join(dir, f)).catch(() => {})
+      }
+    }
+    return entry
+  })
 }
 
 async function listHistory(rel) {
@@ -523,6 +580,33 @@ function caseClashError(abs) {
   return null
 }
 
+/**
+ * Resolve symlinks on the target — or on its nearest existing ancestor when
+ * the file does not exist yet — and refuse anything escaping the real vault.
+ * A lexical prefix check alone misses a symlink planted inside the vault.
+ */
+function assertRealInsideVault(abs) {
+  const root = fs.realpathSync(VAULT)
+  let cur = abs
+  const tail = []
+  for (;;) {
+    try {
+      const resolved = path.resolve(fs.realpathSync(cur), ...tail.reverse())
+      if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+        throw Object.assign(new Error('非法路径（符号链接指向仓库外）'), { status: 400 })
+      }
+      return
+    } catch (e) {
+      if (e.status === 400) throw e
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e
+      const parent = path.dirname(cur)
+      if (parent === cur) throw Object.assign(new Error('非法路径'), { status: 400 })
+      tail.push(path.basename(cur))
+      cur = parent
+    }
+  }
+}
+
 function safeResolve(rel) {
 const stripped = normalizeRelInput(rel)
   // An empty path used to resolve to the vault root, which made DELETE /api/file
@@ -539,6 +623,7 @@ const stripped = normalizeRelInput(rel)
   if (abs === VAULT || !abs.startsWith(VAULT + path.sep)) {
     throw Object.assign(new Error('非法路径'), { status: 400 })
   }
+  assertRealInsideVault(abs)
   return abs
 }
 const relOf = (abs) => path.relative(VAULT, abs).split(path.sep).join('/')
@@ -736,6 +821,7 @@ const stripped = normalizeRelInput(rel)
   if (!abs.startsWith(path.join(VAULT, ASSET_ROOT) + path.sep)) {
     throw Object.assign(new Error('非法附件路径'), { status: 400 })
   }
+  assertRealInsideVault(abs)
   return abs
 }
 const assetRelOf = (abs) => path.relative(VAULT, abs).split(path.sep).join('/')
@@ -796,19 +882,22 @@ async function readAssetTombstones() {
   } catch { return {} }
 }
 async function writeAssetTombstones(map) {
-  await fsp.mkdir(path.dirname(assetTombstonePath()), { recursive: true })
-  await fsp.writeFile(assetTombstonePath(), JSON.stringify(map, null, 2), 'utf8')
+  return withVaultWrite(() => atomicWrite(assetTombstonePath(), JSON.stringify(map, null, 2)))
 }
 async function markAssetDeleted(rel, hash, deviceId) {
-  const map = await readAssetTombstones()
-  map[rel] = { at: now(), hash: String(hash || ''), deviceId: String(deviceId || '') }
-  await writeAssetTombstones(map)
+  return withVaultWrite(async () => {
+    const map = await readAssetTombstones()
+    map[rel] = { at: now(), hash: String(hash || ''), deviceId: String(deviceId || '') }
+    await writeAssetTombstones(map)
+  })
 }
 async function clearAssetTombstone(rel) {
-  const map = await readAssetTombstones()
-  if (!(rel in map)) return
-  delete map[rel]
-  await writeAssetTombstones(map)
+  return withVaultWrite(async () => {
+    const map = await readAssetTombstones()
+    if (!(rel in map)) return
+    delete map[rel]
+    await writeAssetTombstones(map)
+  })
 }
 
 /* ------------------------------------------ orphan attachment retirement */
@@ -1048,6 +1137,20 @@ function corsAllowed(origin, req) {
 
 const app = express()
 app.disable('x-powered-by')
+// Baseline response headers for the shell and API. Attachment responses
+// override CSP with a stricter `sandbox; default-src 'none'` in
+// guardAttachmentResponse(). 'unsafe-inline' is kept only for the first-paint
+// theme script in index.html; object/base/frame restrictions still apply.
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+  res.setHeader('Referrer-Policy', 'no-referrer')
+  res.setHeader('Content-Security-Policy',
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    + "img-src 'self' data: blob: http: https:; font-src 'self' data:; "
+    + "connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+  next()
+})
 app.use(express.json({ limit: '20mb' }))
 app.use((req, res, next) => {
   if (!requestHostOk(req)) return res.status(403).json({ error: 'invalid host' })
@@ -1304,17 +1407,18 @@ app.get('/api/asset/peer', (req, res) => {
 /** Editor insert (or convergent copy): write bytes into this vault's img/. */
 app.put('/api/asset', rawAssetBody, async (req, res) => {
   try {
-    const abs = assetSafeResolve(String(req.query.path || ''))
-    assertAssetExt(abs)
-    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
-    if (!buf.length) return res.status(400).json({ error: '附件内容为空' })
-    if (buf.length > MAX_ASSET_BYTES) return res.status(413).json({ error: '单个附件不能超过 32 MB' })
-    await fsp.mkdir(path.dirname(abs), { recursive: true })
-    await fsp.writeFile(abs, buf)
-    const rel = assetRelOf(abs)
-    await clearAssetTombstone(rel)
-    log('info', 'asset', `写入图片 ${rel}（${buf.length} B）`)
-    res.json({ path: rel, hash: assetHash(buf), size: buf.length, mtime: Date.now() })
+    await withVaultWrite(async () => {
+      const abs = assetSafeResolve(String(req.query.path || ''))
+      assertAssetExt(abs)
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
+      if (!buf.length) return res.status(400).json({ error: '附件内容为空' })
+      if (buf.length > MAX_ASSET_BYTES) return res.status(413).json({ error: '单个附件不能超过 32 MB' })
+      await atomicWrite(abs, buf)
+      const rel = assetRelOf(abs)
+      await clearAssetTombstone(rel)
+      log('info', 'asset', `写入图片 ${rel}（${buf.length} B）`)
+      res.json({ path: rel, hash: assetHash(buf), size: buf.length, mtime: Date.now() })
+    })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
 
@@ -1357,39 +1461,40 @@ app.get('/api/file', async (req, res) => {
  * action, and every overwrite leaves a snapshot in .lumen-history first.
  */
 async function commitFile(rel, body, opts = {}) {
-  const abs = safeResolve(rel)
-  assertNotePath(abs)
-  const cur = await current(rel).catch(() => null)
-  const content = String(body?.content ?? '')
-  const baseHash = String(body?.baseHash || '')
-  const force = body?.force === true || body?.force === '1' || opts.force === true
-  if (cur) {
-    const diskHash = fnv1a(cur.content)
-    const incomingHash = fnv1a(content)
-    // Old baseHash values are pre-normalization fingerprints; treat them as a
-    // match for the unchanged disk content instead of raising a false conflict.
-    const diskUnchangedFromBase = baseHash === diskHash || baseHash === fnv1aLegacy(cur.content)
-    const changed = baseHash ? !diskUnchangedFromBase && diskHash !== incomingHash : true
-    if (changed && !force) return { conflict: cur }
-    if (diskHash === incomingHash) {
-      // Reaping on an unchanged save too: it is idempotent and clears img/
-      // leftovers written by older builds that never retired orphaned images.
-      await reapOrphanAssets(rel, content, opts.origin || '').catch(() => [])
-      return { doc: { ...cur, unchanged: true }, skipped: true }
+  return withVaultWrite(async () => {
+    const abs = safeResolve(rel)
+    assertNotePath(abs)
+    const cur = await current(rel).catch(() => null)
+    const content = String(body?.content ?? '')
+    const baseHash = String(body?.baseHash || '')
+    const force = body?.force === true || body?.force === '1' || opts.force === true
+    if (cur) {
+      const diskHash = fnv1a(cur.content)
+      const incomingHash = fnv1a(content)
+      // Old baseHash values are pre-normalization fingerprints; treat them as a
+      // match for the unchanged disk content instead of raising a false conflict.
+      const diskUnchangedFromBase = baseHash === diskHash || baseHash === fnv1aLegacy(cur.content)
+      const changed = baseHash ? !diskUnchangedFromBase && diskHash !== incomingHash : true
+      if (changed && !force) return { conflict: cur }
+      if (diskHash === incomingHash) {
+        // Reaping on an unchanged save too: it is idempotent and clears img/
+        // leftovers written by older builds that never retired orphaned images.
+        await reapOrphanAssets(rel, content, opts.origin || '').catch(() => [])
+        return { doc: { ...cur, unchanged: true }, skipped: true }
+      }
+      await recordHistory(rel, cur.content, cur.version,
+        opts.reason || (force ? '同步覆盖前' : '保存前'), opts.origin || '')
     }
-    await recordHistory(rel, cur.content, cur.version,
-      opts.reason || (force ? '同步覆盖前' : '保存前'), opts.origin || '')
-  }
-  const h = hash(content)
-  await fsp.mkdir(path.dirname(abs), { recursive: true })
-  await fsp.writeFile(abs, content, 'utf8')
-  // Save is authoritative: retire pictures this note no longer links, back
-  // them up for old version snapshots, and publish tombstones for the cloud.
-  if (cur) await reapOrphanAssets(rel, content, opts.origin || '').catch(() => [])
-  const version = (cur?.version || 0) + 1
-  const meta = { version, hash: h, mtime: now() }
-  versions.set(rel, meta)
-  return { doc: { path: rel, content, ...meta }, skipped: false }
+    const h = hash(content)
+    await atomicWrite(abs, content)
+    // Save is authoritative: retire pictures this note no longer links, back
+    // them up for old version snapshots, and publish tombstones for the cloud.
+    if (cur) await reapOrphanAssets(rel, content, opts.origin || '').catch(() => [])
+    const version = (cur?.version || 0) + 1
+    const meta = { version, hash: h, mtime: now() }
+    versions.set(rel, meta)
+    return { doc: { path: rel, content, ...meta }, skipped: false }
+  })
 }
 
 app.put('/api/file', async (req, res) => {
@@ -1448,20 +1553,21 @@ app.post('/api/prefs', (_req, res) => res.status(400).json({
 
 app.post('/api/file', async (req, res) => {
   try {
-    let rel = normalizeRelInput(req.body?.path || '未命名.md')
-    if (!/\.(md|markdown|txt)$/i.test(rel)) rel += '.md'
-    const abs = safeResolve(rel)
-    assertNotePath(abs)
-    if (fs.existsSync(abs)) return res.status(409).json({ error: '同名文件已存在' })
-    const clash = caseClashError(abs)
-    if (clash) return res.status(409).json({ error: clash.message })
-    const created = String(req.body?.content ?? '')
-    await fsp.mkdir(path.dirname(abs), { recursive: true })
-    await fsp.writeFile(abs, created, 'utf8')
-    await recordHistory(rel, created, 1, '新建笔记', String(req.headers['x-lumen-client'] || ''))
-    versions.set(rel, { version: 1, hash: hash(created), mtime: now() })
-    broadcast({ type: 'tree' })
-    res.json({ path: rel })
+    await withVaultWrite(async () => {
+      let rel = normalizeRelInput(req.body?.path || '未命名.md')
+      if (!/\.(md|markdown|txt)$/i.test(rel)) rel += '.md'
+      const abs = safeResolve(rel)
+      assertNotePath(abs)
+      if (fs.existsSync(abs)) return res.status(409).json({ error: '同名文件已存在' })
+      const clash = caseClashError(abs)
+      if (clash) return res.status(409).json({ error: clash.message })
+      const created = String(req.body?.content ?? '')
+      await atomicWrite(abs, created)
+      await recordHistory(rel, created, 1, '新建笔记', String(req.headers['x-lumen-client'] || ''))
+      versions.set(rel, { version: 1, hash: hash(created), mtime: now() })
+      broadcast({ type: 'tree' })
+      res.json({ path: rel })
+    })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
 
@@ -1534,69 +1640,73 @@ async function migrateVcsOnRename(fromRel, toRel) {
 
 app.patch('/api/file', async (req, res) => {
   try {
-    const from = safeResolve(String(req.body?.path || ''))
-    const to = safeResolve(String(req.body?.newPath || ''))
-    assertNotePath(from)
-    assertNotePath(to)
-    if (path.resolve(from) !== path.resolve(to)) {
-      const clash = caseClashError(to)
-      if (clash) return res.status(409).json({ error: clash.message })
-    }
-    await fsp.mkdir(path.dirname(to), { recursive: true })
-    await fsp.rename(from, to)
-    await migrateVcsOnRename(relOf(from), relOf(to)).catch((e) => {
-      console.warn('[sync] 重命名历史迁移失败：', e?.message || e)
+    await withVaultWrite(async () => {
+      const from = safeResolve(String(req.body?.path || ''))
+      const to = safeResolve(String(req.body?.newPath || ''))
+      assertNotePath(from)
+      assertNotePath(to)
+      if (path.resolve(from) !== path.resolve(to)) {
+        const clash = caseClashError(to)
+        if (clash) return res.status(409).json({ error: clash.message })
+      }
+      await fsp.mkdir(path.dirname(to), { recursive: true })
+      await fsp.rename(from, to)
+      await migrateVcsOnRename(relOf(from), relOf(to)).catch((e) => {
+        console.warn('[sync] 重命名历史迁移失败：', e?.message || e)
+      })
+      broadcast({ type: 'tree' })
+      res.json({ ok: true, path: relOf(to) })
     })
-    broadcast({ type: 'tree' })
-    res.json({ ok: true, path: relOf(to) })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
 
 app.delete('/api/file', async (req, res) => {
   try {
-    const abs = safeResolve(String(req.query.path || ''))
-    // Guard BEFORE the ENOENT branch: a case/whitespace variant of img/ that
-    // does not exist must not write a tombstone for a bogus path either.
-    assertNotePath(abs)
-    const origin = String(req.headers['x-lumen-client'] || '')
-    let st = null
-    try { st = await fsp.stat(abs) }
-    catch (e) { if (e.code !== 'ENOENT') throw e }
-    // 磁盘上已经没有这个路径（例如收敛时已被对端删掉）不算失败：删除是幂等的，
-    // 仍然要写墓碑让删除传播，前端也才能继续清理自己的工作副本。
-    if (!st) {
-      const prior = await peekVersions(relOf(abs))
-      if (!prior.tombstone) await markDeleted(relOf(abs), origin).catch(() => {})
-      versions.delete(relOf(abs))
-      manifestCache.delete(relOf(abs))
-      broadcast({ type: 'tree' })
-      return res.json({ ok: true, alreadyGone: true })
-    }
-    const deletedPaths = []
-    if (st.isDirectory()) {
-      const snapshot = async (dir) => {
-        for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
-          const p = path.join(dir, e.name)
-          if (e.isDirectory()) await snapshot(p)
-          else if (/\.(md|markdown|txt)$/i.test(e.name)) {
-            deletedPaths.push(relOf(p))
-            await recordHistory(relOf(p), await fsp.readFile(p, 'utf8').catch(() => ''), 0, '删除前', origin)
+    await withVaultWrite(async () => {
+      const abs = safeResolve(String(req.query.path || ''))
+      // Guard BEFORE the ENOENT branch: a case/whitespace variant of img/ that
+      // does not exist must not write a tombstone for a bogus path either.
+      assertNotePath(abs)
+      const origin = String(req.headers['x-lumen-client'] || '')
+      let st = null
+      try { st = await fsp.stat(abs) }
+      catch (e) { if (e.code !== 'ENOENT') throw e }
+      // 磁盘上已经没有这个路径（例如收敛时已被对端删掉）不算失败：删除是幂等的，
+      // 仍然要写墓碑让删除传播，前端也才能继续清理自己的工作副本。
+      if (!st) {
+        const prior = await peekVersions(relOf(abs))
+        if (!prior.tombstone) await markDeleted(relOf(abs), origin).catch(() => {})
+        versions.delete(relOf(abs))
+        manifestCache.delete(relOf(abs))
+        broadcast({ type: 'tree' })
+        return res.json({ ok: true, alreadyGone: true })
+      }
+      const deletedPaths = []
+      if (st.isDirectory()) {
+        const snapshot = async (dir) => {
+          for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
+            const p = path.join(dir, e.name)
+            if (e.isDirectory()) await snapshot(p)
+            else if (/\.(md|markdown|txt)$/i.test(e.name)) {
+              deletedPaths.push(relOf(p))
+              await recordHistory(relOf(p), await fsp.readFile(p, 'utf8').catch(() => ''), 0, '删除前', origin)
+            }
           }
         }
+        await snapshot(abs)
+        await fsp.rm(abs, { recursive: true, force: true })
+      } else {
+        deletedPaths.push(relOf(abs))
+        await recordHistory(relOf(abs), await fsp.readFile(abs, 'utf8').catch(() => ''), 0, '删除前', origin)
+        await fsp.unlink(abs)
       }
-      await snapshot(abs)
-      await fsp.rm(abs, { recursive: true, force: true })
-    } else {
-      deletedPaths.push(relOf(abs))
-      await recordHistory(relOf(abs), await fsp.readFile(abs, 'utf8').catch(() => ''), 0, '删除前', origin)
-      await fsp.unlink(abs)
-    }
-    versions.delete(relOf(abs))
-    // Tombstones make the deletion converge on the other device instead of the
-    // note being copied back on the next 拉取.
-    for (const rel of deletedPaths) await markDeleted(rel, origin).catch(() => {})
-    broadcast({ type: 'tree' })
-    res.json({ ok: true })
+      versions.delete(relOf(abs))
+      // Tombstones make the deletion converge on the other device instead of the
+      // note being copied back on the next 拉取.
+      for (const rel of deletedPaths) await markDeleted(rel, origin).catch(() => {})
+      broadcast({ type: 'tree' })
+      res.json({ ok: true })
+    })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
 
@@ -1663,25 +1773,39 @@ app.get('/api/storage/browse', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
-/** Copy markdown files into the new vault without overwriting anything there. */
+/**
+ * Copy the vault into a new location without overwriting anything there.
+ * Notes, img/ attachments AND the hidden .lumen-history / .lumen-vcs folders
+ * all travel together: dropping the hidden folders used to silently erase all
+ * version timelines, image backups and tombstones on a storage migration.
+ * Returns the number of notes copied (the number the UI displays).
+ */
 async function migrateVault(from, to) {
   let count = 0
-  async function copyDir(src) {
+  let extras = 0
+  const keepHidden = new Set([ASSET_ROOT, HISTORY_FOLDER, VCS_FOLDER])
+  async function copyDir(src, section) {
     const list = await fsp.readdir(src, { withFileTypes: true }).catch(() => [])
     for (const e of list) {
-      if (e.name.startsWith('.')) continue
+      // Only the vault root filters dot entries; inside the three carried
+      // folders (e.g. .lumen-vcs/asset-tombstones.json) hidden files are data.
+      if (section === 'vault' && e.name.startsWith('.') && !keepHidden.has(e.name)) continue
       const s = path.join(src, e.name)
       const d = path.join(to, path.relative(from, s))
-      if (e.isDirectory()) await copyDir(s)
-      else if (e.isFile() && /\.(md|markdown|txt)$/i.test(e.name)) {
-        if (fs.existsSync(d)) continue
-        await fsp.mkdir(path.dirname(d), { recursive: true })
-        await fsp.copyFile(s, d)
-        count++
+      if (e.isDirectory()) {
+        await copyDir(s, section === 'vault' && keepHidden.has(e.name) ? 'carried' : section)
+        continue
       }
+      if (!e.isFile()) continue
+      if (section === 'vault' && !/\.(md|markdown|txt)$/i.test(e.name)) continue
+      if (fs.existsSync(d)) continue
+      await atomicWrite(d, await fsp.readFile(s))
+      if (section === 'vault') count++
+      else extras++
     }
   }
-  await copyDir(from)
+  await copyDir(from, 'vault')
+  if (extras) log('info', 'storage', `迁移附带 ${extras} 个附件/历史文件`)
   return count
 }
 
@@ -1692,38 +1816,40 @@ app.post('/api/storage', async (req, res) => {
         error: '出于安全考虑，保存位置只能在电脑上修改。若确实需要手机端修改，请设置 LUMEN_REMOTE_STORAGE=1 后重启服务。',
       })
     }
-    const target = String(req.body?.path || '').trim()
-    if (!target) return res.status(400).json({ error: '请填写保存位置' })
-    const abs = assertStoragePath(target)
-    if (abs === VAULT) return res.json({ vault: VAULT, changed: false, migrated: 0 })
-    await fsp.mkdir(abs, { recursive: true })
-    // Resolve symlinks before re-checking the whitelist.
-    const real = await fsp.realpath(abs).catch(() => abs)
-    if (STORAGE_ROOTS.length && !STORAGE_ROOTS.some((r) => real === r || real.startsWith(r + path.sep))) {
-      throw Object.assign(new Error('该目录指向了允许范围之外'), { status: 400 })
-    }
-    const probe = path.join(abs, `.lumen-write-${process.pid}`)
-    await fsp.writeFile(probe, 'ok', 'utf8')
-    await fsp.unlink(probe).catch(() => {})
+    await withVaultWrite(async () => {
+      const target = String(req.body?.path || '').trim()
+      if (!target) return res.status(400).json({ error: '请填写保存位置' })
+      const abs = assertStoragePath(target)
+      if (abs === VAULT) return res.json({ vault: VAULT, changed: false, migrated: 0 })
+      await fsp.mkdir(abs, { recursive: true })
+      // Resolve symlinks before re-checking the whitelist.
+      const real = await fsp.realpath(abs).catch(() => abs)
+      if (STORAGE_ROOTS.length && !STORAGE_ROOTS.some((r) => real === r || real.startsWith(r + path.sep))) {
+        throw Object.assign(new Error('该目录指向了允许范围之外'), { status: 400 })
+      }
+      const probe = path.join(abs, `.lumen-write-${process.pid}`)
+      await fsp.writeFile(probe, 'ok', 'utf8')
+      await fsp.unlink(probe).catch(() => {})
 
-    const migrated = req.body?.migrate ? await migrateVault(VAULT, abs) : 0
-    const previous = VAULT
-    VAULT = abs
-    versions.clear()
-    manifestCache.clear()
-    if (typeof peerCloud !== 'undefined') peerCloud.clear()
-    writeConfig({ vault: abs, updatedAt: now() })
-    // The hidden history and version-chain folders belong to the new vault too.
-    await ensureHistoryDir()
-    await ensureVcsDir()
-    await fsp.mkdir(path.join(VAULT, 'img'), { recursive: true })
-    await restartWatcher()
-    broadcast({ type: 'vault', vault: VAULT, name: path.basename(VAULT), previous })
-    broadcast({ type: 'tree' })
-    const msg = `vault: ${previous} -> ${VAULT} (migrated ${migrated} notes)`
-    console.log(`[storage] ${msg}`)
-    log('info', 'storage', '仓库已切换：' + msg)
-    res.json({ vault: VAULT, vaultName: path.basename(VAULT), changed: true, migrated })
+      const migrated = req.body?.migrate ? await migrateVault(VAULT, abs) : 0
+      const previous = VAULT
+      VAULT = abs
+      versions.clear()
+      manifestCache.clear()
+      if (typeof peerCloud !== 'undefined') peerCloud.clear()
+      writeConfig({ vault: abs, updatedAt: now() })
+      // The hidden history and version-chain folders belong to the new vault too.
+      await ensureHistoryDir()
+      await ensureVcsDir()
+      await fsp.mkdir(path.join(VAULT, 'img'), { recursive: true })
+      await restartWatcher()
+      broadcast({ type: 'vault', vault: VAULT, name: path.basename(VAULT), previous })
+      broadcast({ type: 'tree' })
+      const msg = `vault: ${previous} -> ${VAULT} (migrated ${migrated} notes)`
+      console.log(`[storage] ${msg}`)
+      log('info', 'storage', '仓库已切换：' + msg)
+      res.json({ vault: VAULT, vaultName: path.basename(VAULT), changed: true, migrated })
+    })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
 
@@ -1745,21 +1871,23 @@ app.get('/api/history/content', async (req, res) => {
 
 app.post('/api/history/restore', async (req, res) => {
   try {
-    const entry = JSON.parse(await fsp.readFile(historyFile(req.body?.id), 'utf8'))
-    const rel = entry.path
-    const abs = safeResolve(rel)
-    const cur = await current(rel).catch(() => null)
-    if (cur && cur.content !== entry.content) {
-      await recordHistory(rel, cur.content, cur.version, '恢复前', String(req.headers['x-lumen-client'] || ''))
-    }
-    await fsp.mkdir(path.dirname(abs), { recursive: true })
-    await fsp.writeFile(abs, entry.content, 'utf8')
-    const version = (cur?.version || 0) + 1
-    const meta = { version, hash: hash(entry.content), mtime: now() }
-    versions.set(rel, meta)
-    const payload = { path: rel, content: entry.content, ...meta }
-    broadcast({ type: 'file', ...payload, origin: String(req.headers['x-lumen-client'] || '') })
-    res.json(payload)
+    await withVaultWrite(async () => {
+      const entry = JSON.parse(await fsp.readFile(historyFile(req.body?.id), 'utf8'))
+      const rel = entry.path
+      const abs = safeResolve(rel)
+      assertNotePath(abs)
+      const cur = await current(rel).catch(() => null)
+      if (cur && cur.content !== entry.content) {
+        await recordHistory(rel, cur.content, cur.version, '恢复前', String(req.headers['x-lumen-client'] || ''))
+      }
+      await atomicWrite(abs, String(entry.content ?? ''))
+      const version = (cur?.version || 0) + 1
+      const meta = { version, hash: hash(entry.content), mtime: now() }
+      versions.set(rel, meta)
+      const payload = { path: rel, content: entry.content, ...meta }
+      broadcast({ type: 'file', ...payload, origin: String(req.headers['x-lumen-client'] || '') })
+      res.json(payload)
+    })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
 
@@ -1850,9 +1978,11 @@ async function readVersions(rel, content = '') {
 }
 
 async function writeVersions(rel, state) {
-  await ensureVcsDir()
-  await fsp.writeFile(vcsFileFor(rel), JSON.stringify(state), 'utf8')
-  return state
+  return withVaultWrite(async () => {
+    await ensureVcsDir()
+    await atomicWrite(vcsFileFor(rel), JSON.stringify(state))
+    return state
+  })
 }
 
 function appendVersion(state, source, content, message, reason, deviceId) {
@@ -1869,6 +1999,47 @@ function appendVersion(state, source, content, message, reason, deviceId) {
 /** Cloud copies published by OTHER devices while connected. In-memory only:
  *  a device republishes on connect, so nothing stale survives a restart. */
 const peerCloud = new Map()
+/** Bound the in-memory cloud snapshot pool: a paired client chooses its own
+ *  deviceId, so without device/age/byte caps a long-running service (or a
+ *  buggy client) could grow this map without limit. */
+const PEER_CLOUD_MAX_DEVICES = 24
+const PEER_CLOUD_MAX_BYTES = 64 * 1024 * 1024
+const PEER_CLOUD_TTL_MS = 7 * 24 * 60 * 60 * 1000
+function capPeerCloud(keepId) {
+  const t = now()
+  for (const [id, p] of peerCloud) {
+    if (id !== keepId && Number(p.at || 0) && t - Number(p.at) > PEER_CLOUD_TTL_MS) {
+      peerCloud.delete(id)
+    }
+  }
+  const evictOldest = () => {
+    let victim = null, oldest = Infinity
+    for (const [id, p] of peerCloud) {
+      if (id === keepId) continue
+      if (Number(p.at || 0) < oldest) { oldest = Number(p.at || 0); victim = id }
+    }
+    if (victim) peerCloud.delete(victim)
+    return !!victim
+  }
+  while (peerCloud.size > PEER_CLOUD_MAX_DEVICES) if (!evictOldest()) break
+  let bytes = 0
+  for (const p of peerCloud.values()) {
+    let b = 0
+    for (const d of p.docs?.values() || []) b += (String(d.content || '').length) * 2
+    p.bytes = b
+    bytes += b
+  }
+  while (bytes > PEER_CLOUD_MAX_BYTES && peerCloud.size > 1) {
+    let victim = null, oldest = Infinity
+    for (const [id, p] of peerCloud) {
+      if (id === keepId) continue
+      if (Number(p.at || 0) < oldest) { oldest = Number(p.at || 0); victim = id }
+    }
+    if (!victim) break
+    bytes -= Number(peerCloud.get(victim)?.bytes || 0)
+    peerCloud.delete(victim)
+  }
+}
 const vcsOrigin = (req) => String(req.headers['x-lumen-client'] || '')
 const vcsChanged = (req, rel) => {
   // 本机内容变了：稍后把新快照推给链路对端。以前只在连上的那一刻推一次，
@@ -2008,6 +2179,7 @@ app.post('/api/versions/publish', async (req, res) => {
       // 本机直接和第三台设备比对（三方混比会造出假冲突）。
       via: sessions.get(sessionFrom(req))?.device?.link ? 'link' : 'device',
     })
+    capPeerCloud(deviceId)
     res.json({ ok: true, count: map.size + graves.size + assetMap.size + assetTombs.size })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
@@ -2035,7 +2207,10 @@ async function localTombstones() {
     let raw
     try { raw = JSON.parse(await fsp.readFile(path.join(vcsRoot(), name), 'utf8')) } catch { continue }
     const rel = String(raw?.path || '')
-    if (!rel || !raw?.tombstone || fs.existsSync(safeResolve(rel))) continue
+    if (!rel || !raw?.tombstone) continue
+    let abs = null
+    try { abs = safeResolve(rel) } catch { continue }
+    if (fs.existsSync(abs)) continue
     out.push({
       path: rel, at: Number(raw.tombstone.at || 0),
       deviceId: String(raw.tombstone.deviceId || ''),
@@ -2100,7 +2275,9 @@ async function localInventory() {
     try { raw = JSON.parse(await fsp.readFile(path.join(vcsRoot(), name), 'utf8')) } catch { continue }
     const rel = String(raw?.path || '')
     if (!rel || !raw?.tombstone || map.has(rel)) continue
-    if (fs.existsSync(safeResolve(rel))) continue // recreated under the same name
+    let abs = null
+    try { abs = safeResolve(rel) } catch { continue }
+    if (fs.existsSync(abs)) continue // recreated under the same name
     map.set(rel, {
       exists: false, deleted: true, content: '', hash: '',
       at: Number(raw.tombstone.at || 0),
@@ -2162,45 +2339,49 @@ function setPeerTombstone(selfId, rel) {
 
 /** Make local .md, local timeline, this device's cloud and the peer copy agree. */
 async function alignCloud(rel, content, selfId, fromLocalOnly = false) {
-  const h = fnv1a(content)
-  let state = await readVersions(rel, content)
-  if (state.local.versions?.[0]?.hash !== h) {
-    state = appendVersion(state, 'local', content, '已收敛',
-      fromLocalOnly ? '从本端拷贝到云仓库' : '两端一致').state
-  }
-  if (state.cloud.versions?.[0]?.hash !== h) {
-    state = appendVersion(state, 'cloud', content, '已收敛', '两端一致', selfId).state
-  }
-  state = { ...state, baseHash: h, tombstone: null }
-  await writeVersions(rel, state)
-  setPeerDoc(selfId, rel, content, h, h)
-  return state
+  return withVaultWrite(async () => {
+    const h = fnv1a(content)
+    let state = await readVersions(rel, content)
+    if (state.local.versions?.[0]?.hash !== h) {
+      state = appendVersion(state, 'local', content, '已收敛',
+        fromLocalOnly ? '从本端拷贝到云仓库' : '两端一致').state
+    }
+    if (state.cloud.versions?.[0]?.hash !== h) {
+      state = appendVersion(state, 'cloud', content, '已收敛', '两端一致', selfId).state
+    }
+    state = { ...state, baseHash: h, tombstone: null }
+    await writeVersions(rel, state)
+    setPeerDoc(selfId, rel, content, h, h)
+    return state
+  })
 }
 
 /** Destructive: snapshot into .lumen-history, remove .md, write a tombstone. */
 async function deleteForConverge(rel, selfId) {
-  // Last line of defence: every converge/resolve path that removes a file
-  // must be a NOTE. Attachments are retired by retireAsset() with a backup.
-  assertNoteRel(rel)
-  const cur = await current(rel).catch(() => null)
-  if (cur) {
-    await recordHistory(rel, cur.content, cur.version, '收敛删除前', selfId)
-    await fsp.unlink(safeResolve(rel)).catch(() => {})
-    versions.delete(rel)
-  }
-  let state = await readVersions(rel, '')
-  state = appendVersion(state, 'local', '', '已删除', '两端一致删除').state
-  state.local.versions[0].deleted = true
-  state = appendVersion(state, 'cloud', '', '已删除', '两端一致删除', selfId).state
-  state.cloud.versions[0].deleted = true
-  state = {
-    ...state, baseHash: '',
-    tombstone: { at: now(), deviceId: selfId, content: cur?.content ?? '' },
-  }
-  await writeVersions(rel, state)
-  setPeerTombstone(selfId, rel)
-  manifestCache.delete(rel)
-  return state
+  return withVaultWrite(async () => {
+    // Last line of defence: every converge/resolve path that removes a file
+    // must be a NOTE. Attachments are retired by retireAsset() with a backup.
+    assertNoteRel(rel)
+    const cur = await current(rel).catch(() => null)
+    if (cur) {
+      await recordHistory(rel, cur.content, cur.version, '收敛删除前', selfId)
+      await fsp.unlink(safeResolve(rel)).catch(() => {})
+      versions.delete(rel)
+    }
+    let state = await readVersions(rel, '')
+    state = appendVersion(state, 'local', '', '已删除', '两端一致删除').state
+    state.local.versions[0].deleted = true
+    state = appendVersion(state, 'cloud', '', '已删除', '两端一致删除', selfId).state
+    state.cloud.versions[0].deleted = true
+    state = {
+      ...state, baseHash: '',
+      tombstone: { at: now(), deviceId: selfId, content: cur?.content ?? '' },
+    }
+    await writeVersions(rel, state)
+    setPeerTombstone(selfId, rel)
+    manifestCache.delete(rel)
+    return state
+  })
 }
 
 /**
@@ -2303,8 +2484,7 @@ async function convergeAssets(selfId, online) {
         const buf = peerAssetBytes(P.deviceId, rel)
         if (!buf) { out.errors.push(`${rel}：对端附件内容不可用`); continue }
         const abs = assetSafeResolve(rel)
-        await fsp.mkdir(path.dirname(abs), { recursive: true })
-        await fsp.writeFile(abs, buf)
+        await atomicWrite(abs, buf)
         await clearAssetTombstone(rel)
         out.copied++
         continue
@@ -2318,7 +2498,7 @@ async function convergeAssets(selfId, online) {
 }
 
 async function convergeVault(selfId) {
-  const online = onlinePeerIds()
+  const online = onlinePeerIds(false, selfId)
   // 快照池里"非自己"的对端数量，与是否此刻在线无关。用于让 UI 区分
   // 「从没连过」和「快照在、只是 WS 暂断/服务刚重启」，避免一律报未连接。
   const peerSeen = [...peerCloud.values()].filter((p) => p.deviceId !== selfId).length
@@ -2436,7 +2616,7 @@ app.post('/api/versions/converge', async (req, res) => {
     // 拉取前先与相连的另一台电脑交换一轮快照，保证收敛看到的是最新对端数据。
     if (linkState.connected) await Promise.all([linkPublish(), linkPullPeers()])
     const selfId = String(req.body?.selfId || '')
-    const out = await convergeVault(selfId)
+    const out = await withVaultWrite(() => convergeVault(selfId))
     res.json(out)
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
@@ -2444,93 +2624,94 @@ app.post('/api/versions/converge', async (req, res) => {
 /** 用户在分屏里选定版本：写 .md、记两端版本、推进基线、广播给对端 apply。 */
 app.post('/api/versions/resolve', async (req, res) => {
   try {
-    const selfId = String(req.body?.selfId || '')
-    const originClient = vcsOrigin(req)
-    const items = Array.isArray(req.body?.items) ? req.body.items : []
-    const assetItems = Array.isArray(req.body?.assets) ? req.body.assets : []
-    const results = []
-    const assetResults = []
-    const events = []
-    for (const it of items) {
-      const rel = String(it?.path || '')
-      if (!rel) continue
-      try {
-        assertNoteRel(rel)
-        if (String(it?.choice || '') === 'delete') {
-          await deleteForConverge(rel, selfId)
-          events.push({ path: rel, action: 'delete' })
-          results.push({ path: rel, ok: true, action: 'delete' })
-          continue
-        }
-        const content = String(it?.content ?? '')
-        await commitFile(rel, { content, force: true }, {
-          force: true, reason: it?.restore ? '恢复版本前' : '选用版本前', origin: originClient,
-        })
-        await alignCloud(rel, content, selfId, !!it?.restore)
-        events.push({ path: rel, action: 'write', content })
-        results.push({ path: rel, ok: true, action: 'write' })
-      } catch (e) {
-        results.push({ path: rel, ok: false, error: e.message })
-      }
-    }
-    // Attachment conflicts are chosen on a simple card, not in the note diff.
-    for (const it of assetItems) {
-      const rel = String(it?.path || '')
-      const choice = String(it?.choice || 'local')
-      if (!rel) continue
-      try {
-        const abs = assetSafeResolve(rel)
-        if (choice === 'delete') {
-          await retireAsset(rel, originClient)
-          for (const [id, map] of peerAssets.entries()) if (id !== selfId) map.delete(rel)
-          for (const p of peerCloud.values()) if (p.deviceId !== selfId) p.assets?.delete(rel)
-          assetResults.push({ path: rel, ok: true, action: 'delete' })
-          continue
-        }
-        if (choice === 'peer') {
-          let buf = null
-          const wanted = String(it?.deviceId || '')
-          if (wanted && wanted !== selfId) {
-            // 冲突里带了设备 id：只取该设备上传的字节，避免多设备串台。
-            buf = peerAssets.get(wanted)?.get(rel)?.buf || null
-          } else {
-            // 旧客户端/手机收敛路径不带 id：保持原来的遍历行为。
-            for (const [id, map] of peerAssets.entries()) {
-              if (id === selfId) continue
-              const e = map.get(rel)
-              if (e) { buf = e.buf; break }
-            }
+    await withVaultWrite(async () => {
+      const selfId = String(req.body?.selfId || '')
+      const originClient = vcsOrigin(req)
+      const items = Array.isArray(req.body?.items) ? req.body.items : []
+      const assetItems = Array.isArray(req.body?.assets) ? req.body.assets : []
+      const results = []
+      const assetResults = []
+      const events = []
+      for (const it of items) {
+        const rel = String(it?.path || '')
+        if (!rel) continue
+        try {
+          assertNoteRel(rel)
+          if (String(it?.choice || '') === 'delete') {
+            await deleteForConverge(rel, selfId)
+            events.push({ path: rel, action: 'delete' })
+            results.push({ path: rel, ok: true, action: 'delete' })
+            continue
           }
-          if (!buf) throw new Error('对端附件内容不可用')
-          await fsp.mkdir(path.dirname(abs), { recursive: true })
-          await fsp.writeFile(abs, buf)
-          await clearAssetTombstone(rel)
-          assetResults.push({ path: rel, ok: true, action: 'peer' })
-          continue
+          const content = String(it?.content ?? '')
+          await commitFile(rel, { content, force: true }, {
+            force: true, reason: it?.restore ? '恢复版本前' : '选用版本前', origin: originClient,
+          })
+          await alignCloud(rel, content, selfId, !!it?.restore)
+          events.push({ path: rel, action: 'write', content })
+          results.push({ path: rel, ok: true, action: 'write' })
+        } catch (e) {
+          results.push({ path: rel, ok: false, error: e.message })
         }
-        // Keep this device's copy and make it available to the other side.
-        const buf = await fsp.readFile(abs)
-        for (const p of peerCloud.values()) {
-          if (p.deviceId === selfId) continue
-          putPeerAsset(p.deviceId, rel, buf, { mtime: Date.now() })
-          p.assets?.set(rel, { hash: assetHash(buf), size: buf.length, mtime: Date.now(), at: now() })
-        }
-        assetResults.push({ path: rel, ok: true, action: 'local' })
-      } catch (e) {
-        assetResults.push({ path: rel, ok: false, error: e.message })
       }
-    }
-    manifestCache.clear()
-    broadcast({ type: 'tree' })
-    // An attachment-only decision has no note events; broadcasting an empty
-    // converge would make the other device show a misleading "0 篇收敛" toast.
-    if (events.length) {
-      broadcast({
-        type: 'converge', origin: selfId, clientId: originClient,
-        items: events, at: now(),
-      })
-    }
-    res.json({ results, assetResults })
+      // Attachment conflicts are chosen on a simple card, not in the note diff.
+      for (const it of assetItems) {
+        const rel = String(it?.path || '')
+        const choice = String(it?.choice || 'local')
+        if (!rel) continue
+        try {
+          const abs = assetSafeResolve(rel)
+          if (choice === 'delete') {
+            await retireAsset(rel, originClient)
+            for (const [id, map] of peerAssets.entries()) if (id !== selfId) map.delete(rel)
+            for (const p of peerCloud.values()) if (p.deviceId !== selfId) p.assets?.delete(rel)
+            assetResults.push({ path: rel, ok: true, action: 'delete' })
+            continue
+          }
+          if (choice === 'peer') {
+            let buf = null
+            const wanted = String(it?.deviceId || '')
+            if (wanted && wanted !== selfId) {
+              // 冲突里带了设备 id：只取该设备上传的字节，避免多设备串台。
+              buf = peerAssets.get(wanted)?.get(rel)?.buf || null
+            } else {
+              // 旧客户端/手机收敛路径不带 id：保持原来的遍历行为。
+              for (const [id, map] of peerAssets.entries()) {
+                if (id === selfId) continue
+                const e = map.get(rel)
+                if (e) { buf = e.buf; break }
+              }
+            }
+            if (!buf) throw new Error('对端附件内容不可用')
+            await atomicWrite(abs, buf)
+            await clearAssetTombstone(rel)
+            assetResults.push({ path: rel, ok: true, action: 'peer' })
+            continue
+          }
+          // Keep this device's copy and make it available to the other side.
+          const buf = await fsp.readFile(abs)
+          for (const p of peerCloud.values()) {
+            if (p.deviceId === selfId) continue
+            putPeerAsset(p.deviceId, rel, buf, { mtime: Date.now() })
+            p.assets?.set(rel, { hash: assetHash(buf), size: buf.length, mtime: Date.now(), at: now() })
+          }
+          assetResults.push({ path: rel, ok: true, action: 'local' })
+        } catch (e) {
+          assetResults.push({ path: rel, ok: false, error: e.message })
+        }
+      }
+      manifestCache.clear()
+      broadcast({ type: 'tree' })
+      // An attachment-only decision has no note events; broadcasting an empty
+      // converge would make the other device show a misleading "0 篇收敛" toast.
+      if (events.length) {
+        broadcast({
+          type: 'converge', origin: selfId, clientId: originClient,
+          items: events, at: now(),
+        })
+      }
+      res.json({ results, assetResults })
+    })
   } catch (e) { res.status(e.status || 500).json({ error: e.message }) }
 })
 
@@ -2770,18 +2951,22 @@ function broadcastPresence(except) {
 
 /** Device ids that currently hold an authorised, non-loopback socket. A cloud
  *  snapshot left behind by an offline device must never drive convergence. */
-function onlinePeerIds(includeLocal = false) {
+function onlinePeerIds(includeLocal = false, selfId = '') {
   const ids = new Set()
+  // A loopback socket can carry a paired deviceId (e.g. the local shell or a
+  // desktop-to-desktop link). Counting our own id as "online" makes converge
+  // run against an empty peer inventory instead of reporting no peer.
+  const exclude = selfId ? new Set([selfId]) : null
   for (const ws of wss.clients) {
     if (ws.readyState !== WebSocket.OPEN || ws.allowed !== true) continue
     // 已配对设备凭 deviceId 计入在线，与传输是回环还是局域网无关（电脑↔
     // 电脑链路可能走回环，手机走局域网）；渲染层外壳 clientId 仍仅限本机。
-    if (ws.deviceId) ids.add(ws.deviceId)
+    if (ws.deviceId && !exclude?.has(ws.deviceId)) ids.add(ws.deviceId)
     if (ws.isLocal && !includeLocal) continue
-    if (ws.clientId) ids.add(ws.clientId)
+    if (ws.clientId && !exclude?.has(ws.clientId)) ids.add(ws.clientId)
   }
   // 电脑↔电脑链路：对方服务是「在线对端」，即使它没有反向连回本机的 WS。
-  for (const id of linkPeerIds) ids.add(id)
+  for (const id of linkPeerIds) if (!exclude?.has(id)) ids.add(id)
   return ids
 }
 
@@ -3067,6 +3252,7 @@ async function linkPullPeers() {
     })
     linkPeerIds.add(id)
     capPeerDeviceCount(id)
+    capPeerCloud(id)
     // 面板上「已连接另一台电脑」显示的是对方的名字，不是自己的——对方的
     // 名字只有这份快照里才有。
     if (peerName && peerName !== linkState.remoteName) {

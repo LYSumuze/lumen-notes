@@ -73,7 +73,7 @@ node scripts/build-android.cjs
 `.github/workflows/build-release.yml` 会在 GitHub 的原生 runner 上并行构建 Windows（NSIS x64）、macOS（arm64 DMG）、Linux（AppImage / deb / rpm x64）和 Android（APK），四端产物都来自同一次提交，并**直接上传到 GitHub Release，不经过 Actions Artifact**。
 
 - 推送 `v*` 标签（例如 `git tag v0.1.1 && git push origin v0.1.1`）：自动构建并发布同名 Release。
-- 手动触发：Actions →「全平台构建与发布」→ Run workflow，填写 `tag`；可勾选「预发布」。可重复对同一个 tag（如 `v0.1.0`）运行，会覆盖同名 Release 资产，便于修复后重发。
+- 手动触发：Actions →「全平台构建与发布」→ Run workflow，填写 `tag`；可勾选「预发布」。可重复对同一个 tag（如 `v0.2.0`）运行，会覆盖同名 Release 资产，便于修复后重发。
 - 普通 push 到 `main` 不触发构建，避免无意义的 runner 消耗。
 
 流程是：先创建正式 Release 并写好说明 → 四端各自把安装包和同名 `.sha256` 直接上传，**互不等待**。macOS 用 `macos-latest` runner，若排队较久，其他平台会先出现在 Release 中，DMG 随后补传；Release 说明里也写明了这一点。发布使用仓库内置的 `GITHUB_TOKEN`，不需要个人访问令牌。
