@@ -48,12 +48,12 @@ jobs:
           {
             echo "Lumen Notes ${PKG_VERSION} —— Windows / macOS / Linux / Android 安装包"
             echo
-            echo "由 GitHub Actions 从源码 \`${SHORT}\` 构建，四端使用同一次提交。"
+            echo "Windows / Linux / Android 由 GitHub Actions 从源码 \`${SHORT}\` 构建；macOS arm64 DMG 由本地同版本源码打包后上传。"
             echo
             echo "## 安装包"
             echo
             echo "- Windows x64：\`LumenNotes-${PKG_VERSION}-setup.exe\`"
-            echo "- macOS arm64（Apple 芯片）：\`LumenNotes-${PKG_VERSION}-arm64.dmg\`"
+            echo "- macOS arm64（Apple 芯片）：\`LumenNotes-${PKG_VERSION}-arm64.dmg\`（本地打包上传）"
             echo "- Linux x64：\`LumenNotes-${PKG_VERSION}-linux-amd64.deb\`、\`LumenNotes-${PKG_VERSION}-linux-x86_64.rpm\`、\`LumenNotes-${PKG_VERSION}-linux-x86_64.AppImage\`"
             echo "- Android：\`LumenNotes-${PKG_VERSION}-android.apk\`"
             echo
@@ -68,7 +68,7 @@ jobs:
             echo
             echo "## 上传说明"
             echo
-            echo "各平台构建完成后独立上传安装包，本 Release 不等待所有平台。若某个安装包暂时缺失，通常是该平台 runner 排队中，请稍后刷新本页。"
+            echo "Windows / Linux / Android 构建完成后独立上传安装包，本 Release 不等待所有平台；macOS DMG 由本地打包上传。若某个安装包暂时缺失，通常是该平台 runner 排队中，请稍后刷新本页。"
             echo
             echo "## 最近提交"
             echo
@@ -123,44 +123,8 @@ jobs:
             release-win-v5/*.exe
             release-win-v5/*.exe.sha256
 
-  macos:
-    name: macOS (arm64 DMG)
-    needs: prepare
-    runs-on: macos-latest
-    timeout-minutes: 60
-    env:
-      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.2.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-      - name: 安装依赖
-        run: npm ci --no-audit --no-fund
-      - name: 构建安装包
-        run: npm run build && npx --no-install electron-builder --mac --arm64 --config electron-builder.mac.yml --publish never
-      - name: 校验并生成 SHA256
-        shell: bash
-        run: |
-          set -euo pipefail
-          FILE="$(find release-mac -maxdepth 1 -name '*.dmg' -print -quit)"
-          test -n "$FILE"
-          ls -lh "$FILE"
-          node -e "const c=require('crypto'),fs=require('fs'),p=process.argv[1];fs.writeFileSync(p+'.sha256',c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+require('path').basename(p)+'\n')" "$FILE"
-          cat "$FILE.sha256"
-      - name: 直接上传到 Release
-        uses: softprops/action-gh-release@v3.0.6
-        with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          draft: false
-          prerelease: ${{ fromJSON(env.PRERELEASE) }}
-          make_latest: ${{ !fromJSON(env.PRERELEASE) }}
-          fail_on_unmatched_files: true
-          files: |
-            release-mac/*.dmg
-            release-mac/*.dmg.sha256
-
+  # macOS arm64 DMG 不在 CI 构建：托管 Apple Silicon runner 排队严重且会被取消。
+  # 发布流程：本地执行 npm run dist:mac，再将 dmg 与 .sha256 上传到对应 Release。
   linux:
     name: Linux (AppImage / deb / rpm x64)
     needs: prepare
